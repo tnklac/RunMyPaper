@@ -154,6 +154,10 @@ def main():
         "--resume", action="store_true",
         help="With --analyze-manifest, skip papers whose analysis JSON already exists.",
     )
+    parser.add_argument(
+        "--model",
+        help="Override LLM model name (e.g. gemini-4-helium, gpt-4.1, o4-mini). Defaults to ANALYSIS_MODEL / CODEGEN_MODEL env or gemini-4-helium.",
+    )
     parser.add_argument("--output-dir", type=Path, default=PDF_RUNS_DIR, help="Directory for Docling outputs.")
     args = parser.parse_args()
 
@@ -223,6 +227,7 @@ def main():
                 experiment_id=args.experiment_id,
                 epochs=args.probe_epochs,
                 max_steps=args.probe_max_steps,
+                model_name=args.model,
             )
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             parser.exit(1, f"{exc}\n")
@@ -252,6 +257,7 @@ def main():
                 out_dir=args.experiments_out,
                 max_parallel_gpus=args.max_parallel_gpus,
                 optimize_order=args.optimize_order,
+                model_name=args.model,
             )
             payload = {"manifest": manifest}
             if args.probe_backend in ("local", "kaggle"):
@@ -284,7 +290,7 @@ def main():
         from nodes.analysis_node import GeminiUnavailableError, analyze_manifest
 
         try:
-            outputs = analyze_manifest(args.analyze_manifest, resume=args.resume)
+            outputs = analyze_manifest(args.analyze_manifest, resume=args.resume, model_name=args.model)
         except GeminiUnavailableError as exc:
             parser.exit(1, f"{exc}\n")
         print(json.dumps({"analyses": [str(path) for path in outputs]}, indent=2))

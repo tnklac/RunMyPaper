@@ -157,7 +157,7 @@ def generate_experiment_script(
     *,
     out_path: Path | str,
     repo_context: dict | None = None,
-    model_name: str = DEFAULT_GEMINI_MODEL,
+    model_name: str | None = None,
     timeout: float = DEFAULT_GEMINI_TIMEOUT,
 ) -> dict:
     """Generate and syntax-check a self-contained experiment script for one experiment."""
@@ -473,7 +473,7 @@ def build_paper_experiment_bundle(
     max_parallel_gpus: int = 2,
     per_job_timeout_sec: int = 3600,
     optimize_order: bool = False,
-    model_name: str = DEFAULT_GEMINI_MODEL,
+    model_name: str | None = None,
     timeout: float = DEFAULT_GEMINI_TIMEOUT,
 ) -> dict:
     """Select an experiment subset, generate scripts, and bundle run_experiments.py."""

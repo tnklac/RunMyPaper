@@ -14,6 +14,9 @@ from pydantic import BaseModel
 
 from nodes.analysis_node import DEFAULT_GEMINI_MODEL, DEFAULT_GEMINI_TIMEOUT, _ssl_context
 from nodes.reproduction_plan_node import reproduction_plan
+from tools.llm_client import is_openai_model, load_chat_model, resolve_model_name
+
+_DEFAULT_CHAT_GOOGLE_CLS = ChatGoogleGenerativeAI
 
 TRAIN_FILE_PATTERN = re.compile(r"(train|run|finetune|glue|pissa|lora|main)", re.IGNORECASE)
 GITHUB_HOSTS = {"github.com", "www.github.com"}
@@ -242,14 +245,18 @@ def _validate_python_syntax(source: str, filename: str) -> None:
         raise ValueError(f"Generated probe script has invalid Python syntax: {exc}") from exc
 
 
-def _load_gemini_model(model_name: str, timeout: float) -> ChatGoogleGenerativeAI:
-    load_dotenv(Path(__file__).resolve().parents[1] / ".env")
-    return ChatGoogleGenerativeAI(
-        model=model_name,
-        thinking_level="medium",
-        max_retries=3,
-        timeout=timeout,
-    )
+def _load_gemini_model(model_name: str | None, timeout: float):
+    resolved = resolve_model_name(model_name, "CODEGEN_MODEL", DEFAULT_GEMINI_MODEL)
+    if not is_openai_model(resolved) and ChatGoogleGenerativeAI is not _DEFAULT_CHAT_GOOGLE_CLS:
+        load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+        clean_name = resolved[len("google:"):] if resolved.lower().startswith("google:") else resolved
+        return ChatGoogleGenerativeAI(
+            model=clean_name,
+            thinking_level="medium",
+            max_retries=3,
+            timeout=timeout,
+        )
+    return load_chat_model(resolved, timeout=timeout)
 
 
 def generate_probe_script(
@@ -260,7 +267,7 @@ def generate_probe_script(
     repo_context: dict | None = None,
     epochs: int = 1,
     max_steps: int | None = 20,
-    model_name: str = DEFAULT_GEMINI_MODEL,
+    model_name: str | None = None,
     timeout: float = DEFAULT_GEMINI_TIMEOUT,
 ) -> dict:
     """Generate and syntax-check a self-contained workload probe script from an analysis report."""
@@ -298,7 +305,7 @@ def repair_probe_script(
     script_path: Path | str,
     error_log: str,
     *,
-    model_name: str = DEFAULT_GEMINI_MODEL,
+    model_name: str | None = None,
     timeout: float = DEFAULT_GEMINI_TIMEOUT,
 ) -> dict:
     """Repair an existing probe script using the tail of an error log."""
