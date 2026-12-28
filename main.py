@@ -16,7 +16,7 @@ from nodes.paper_search_node import TOPIC_QUERIES, PaperSearchInput, Venue, pape
 from tools.search_openalex import SearchArgumentError, VenueLookupError, openalex_error_message
 
 
-app = FastAPI(title="Paper Search")
+app = FastAPI(title="RunMyPaper")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],

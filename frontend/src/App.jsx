@@ -192,7 +192,7 @@ export default function App() {
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-row">
-            <div className="brand-title">WhatsMyPaper</div>
+            <div className="brand-title">RunMyPaper</div>
             <button
               type="button"
               className="theme-toggle"

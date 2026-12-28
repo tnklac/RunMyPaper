@@ -395,7 +395,7 @@ def verify_artifact_access(location: str, timeout: float = 5.0) -> dict:
         url = f"https://{url}"
     context = _ssl_context()
     for method in ("HEAD", "GET"):
-        request = Request(url, method=method, headers={"User-Agent": "WhatsMyPaper/0.1"})
+        request = Request(url, method=method, headers={"User-Agent": "RunMyPaper/0.1"})
         try:
             with urlopen(request, timeout=timeout, context=context) as response:
                 code = response.status

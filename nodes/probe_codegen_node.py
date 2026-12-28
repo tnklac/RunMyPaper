@@ -56,7 +56,7 @@ def _github_get(url: str, timeout: float, *, accept: str = "application/vnd.gith
     request = Request(
         url,
         headers={
-            "User-Agent": "WhatsMyPaper/0.1",
+            "User-Agent": "RunMyPaper/0.1",
             "Accept": accept,
         },
     )
