@@ -107,6 +107,18 @@ def main():
         "--generate-probe", type=Path, metavar="REPORT_JSON",
         help="Generate a workload probe script from a saved analysis report.",
     )
+    analysis_mode.add_argument(
+        "--list-experiments", type=Path, metavar="REPORT_JSON",
+        help="List candidate experiments from a saved analysis report.",
+    )
+    analysis_mode.add_argument(
+        "--build-experiments", type=Path, metavar="REPORT_JSON",
+        help="Build (and optionally run) a subset of experiments from a saved analysis report.",
+    )
+    analysis_mode.add_argument(
+        "--repair-experiments", type=Path, metavar="BUNDLE_DIR",
+        help="Repair failed experiment scripts in an existing bundle from an experiments_report.json.",
+    )
     parser.add_argument(
         "--probe-backend", choices=("kaggle", "local", "export_only"), default="export_only",
         help="Workload probe backend (default: export_only).",
@@ -124,11 +136,39 @@ def main():
     )
     parser.add_argument("--into", type=Path, metavar="REPORT_JSON", help="Target analysis report JSON for --import-probe.")
     parser.add_argument("--experiment-id", help="Target experiment ID for --generate-probe.")
+    parser.add_argument(
+        "--experiment-ids", nargs="+", metavar="EXP_ID",
+        help="Ordered subset of experiment IDs to build and run.",
+    )
+    parser.add_argument(
+        "--optimize-order", action="store_true",
+        help="Optimize parallel job order by estimated duration (LPT) instead of strict input order.",
+    )
+    parser.add_argument(
+        "--max-parallel-gpus", type=int, default=2,
+        help="Max GPUs to use in parallel in run_experiments.py (default: 2).",
+    )
+    parser.add_argument(
+        "--experiments-out", type=Path, default=Path("experiments_bundle"), metavar="DIR",
+        help="Output directory for experiment scripts and unified runner.",
+    )
+    parser.add_argument(
+        "--from-report", type=Path, metavar="REPORT_JSON",
+        help="Path to experiments_report.json for --repair-experiments.",
+    )
+    parser.add_argument(
+        "--repair-all-in-runner", action="store_true",
+        help="With --repair-experiments, include all manifest jobs in rebuilt run_experiments.py (not only failed ones).",
+    )
     parser.add_argument("--probe-epochs", type=int, default=1, help="Epochs for --generate-probe (default: 1).")
     parser.add_argument("--probe-max-steps", type=int, default=20, help="Max steps per arm for --generate-probe (default: 20).")
     parser.add_argument(
         "--resume", action="store_true",
         help="With --analyze-manifest, skip papers whose analysis JSON already exists.",
+    )
+    parser.add_argument(
+        "--model",
+        help="Override LLM model name (e.g. gemini-4-helium, gpt-4.1, o4-mini). Defaults to ANALYSIS_MODEL / CODEGEN_MODEL env or gemini-4-helium.",
     )
     parser.add_argument("--output-dir", type=Path, default=PDF_RUNS_DIR, help="Directory for Docling outputs.")
     args = parser.parse_args()
@@ -199,10 +239,79 @@ def main():
                 experiment_id=args.experiment_id,
                 epochs=args.probe_epochs,
                 max_steps=args.probe_max_steps,
+                model_name=args.model,
             )
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             parser.exit(1, f"{exc}\n")
         print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+
+    if args.list_experiments is not None:
+        from nodes.experiment_runner_node import list_paper_experiments
+
+        try:
+            report = json.loads(args.list_experiments.read_text(encoding="utf-8"))
+            experiments = list_paper_experiments(report)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            parser.exit(1, f"{exc}\n")
+        print(json.dumps(experiments, ensure_ascii=False, indent=2))
+        return
+
+    if args.build_experiments is not None:
+        from nodes.experiment_runner_node import build_paper_experiment_bundle, run_experiment_bundle
+        from tools.kaggle_mcp import KaggleMCPError
+
+        try:
+            report = json.loads(args.build_experiments.read_text(encoding="utf-8"))
+            manifest = build_paper_experiment_bundle(
+                report,
+                experiment_ids=args.experiment_ids,
+                out_dir=args.experiments_out,
+                max_parallel_gpus=args.max_parallel_gpus,
+                optimize_order=args.optimize_order,
+                model_name=args.model,
+            )
+            payload = {"manifest": manifest}
+            if args.probe_backend in ("local", "kaggle"):
+                payload["execution"] = run_experiment_bundle(
+                    manifest["runner_script"],
+                    args.probe_backend,
+                    out_dir=args.experiments_out,
+                    kaggle_user=args.kaggle_user,
+                    slug=args.kaggle_slug,
+                    token=args.kaggle_token,
+                )
+        except (OSError, ValueError, json.JSONDecodeError, KaggleMCPError) as exc:
+            parser.exit(1, f"{exc}\n")
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    if args.repair_experiments is not None:
+        if args.from_report is None:
+            parser.error("--repair-experiments requires --from-report REPORT_JSON")
+        from nodes.experiment_runner_node import repair_experiment_bundle, run_experiment_bundle
+        from tools.kaggle_mcp import KaggleMCPError
+
+        try:
+            repair_summary = repair_experiment_bundle(
+                args.repair_experiments,
+                args.from_report,
+                only_failed=not args.repair_all_in_runner,
+                model_name=args.model,
+            )
+            payload = {"repair": repair_summary}
+            if args.probe_backend in ("local", "kaggle") and repair_summary["repaired_experiment_ids"]:
+                payload["run"] = run_experiment_bundle(
+                    repair_summary["runner_script"],
+                    args.probe_backend,
+                    out_dir=args.repair_experiments,
+                    kaggle_user=args.kaggle_user,
+                    slug=args.kaggle_slug,
+                    token=args.kaggle_token,
+                )
+        except (OSError, ValueError, json.JSONDecodeError, KaggleMCPError) as exc:
+            parser.exit(1, f"{exc}\n")
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
 
     if args.plan_analysis is not None:
@@ -221,7 +330,7 @@ def main():
         from nodes.analysis_node import GeminiUnavailableError, analyze_manifest
 
         try:
-            outputs = analyze_manifest(args.analyze_manifest, resume=args.resume)
+            outputs = analyze_manifest(args.analyze_manifest, resume=args.resume, model_name=args.model)
         except GeminiUnavailableError as exc:
             parser.exit(1, f"{exc}\n")
         print(json.dumps({"analyses": [str(path) for path in outputs]}, indent=2))
