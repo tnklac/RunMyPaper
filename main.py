@@ -91,11 +91,122 @@ def main():
         "--plan-analysis", type=Path, nargs="+", metavar="REPORT",
         help="Shortlist experiments from saved analysis reports with contribution links.",
     )
+    analysis_mode.add_argument(
+        "--probe", type=Path, metavar="SCRIPT",
+        help="Run or export a workload probe script.",
+    )
+    analysis_mode.add_argument(
+        "--probe-batch", type=Path, nargs="+", metavar="SCRIPT",
+        help="Run or export multiple workload probe scripts in a single batch.",
+    )
+    analysis_mode.add_argument(
+        "--import-probe", type=Path, metavar="PROBE_JSON",
+        help="Merge a saved workload probe JSON into an analysis report (requires --into).",
+    )
+    analysis_mode.add_argument(
+        "--generate-probe", type=Path, metavar="REPORT_JSON",
+        help="Generate a workload probe script from a saved analysis report.",
+    )
+    parser.add_argument(
+        "--probe-backend", choices=("kaggle", "local", "export_only"), default="export_only",
+        help="Workload probe backend (default: export_only).",
+    )
+    parser.add_argument("--kaggle-user", help="Kaggle username for the kaggle probe backend.")
+    parser.add_argument("--kaggle-slug", help="Kaggle kernel slug (or user/slug) for the kaggle probe backend.")
+    parser.add_argument("--kaggle-token", help="Optional Kaggle API token (prefer KAGGLE_API_TOKEN or KAGGLE_API_KEY env).")
+    parser.add_argument(
+        "--probe-out", type=Path, default=Path("probe_output"), metavar="DIR",
+        help="Output directory for workload probe artifacts (default: probe_output).",
+    )
+    parser.add_argument(
+        "--parallel-single-gpu", action="store_true",
+        help="With --probe-batch, run up to 2 single-GPU jobs concurrently when >= 2 GPUs are available.",
+    )
+    parser.add_argument("--into", type=Path, metavar="REPORT_JSON", help="Target analysis report JSON for --import-probe.")
+    parser.add_argument("--experiment-id", help="Target experiment ID for --generate-probe.")
+    parser.add_argument("--probe-epochs", type=int, default=1, help="Epochs for --generate-probe (default: 1).")
+    parser.add_argument("--probe-max-steps", type=int, default=20, help="Max steps per arm for --generate-probe (default: 20).")
+    parser.add_argument(
+        "--resume", action="store_true",
+        help="With --analyze-manifest, skip papers whose analysis JSON already exists.",
+    )
     parser.add_argument("--output-dir", type=Path, default=PDF_RUNS_DIR, help="Directory for Docling outputs.")
     args = parser.parse_args()
 
+    if args.probe is not None:
+        from nodes.workload_probe_node import run_probe
+        from tools.kaggle_mcp import KaggleMCPError
+
+        try:
+            probe = run_probe(
+                args.probe,
+                args.probe_backend,
+                out_dir=args.probe_out,
+                kaggle_user=args.kaggle_user,
+                slug=args.kaggle_slug,
+                token=args.kaggle_token,
+            )
+        except (OSError, ValueError, KaggleMCPError) as exc:
+            parser.exit(1, f"{exc}\n")
+        print(json.dumps(probe, ensure_ascii=False, indent=2))
+        return
+
+    if args.probe_batch is not None:
+        from nodes.workload_probe_node import run_batch_probe
+        from tools.kaggle_mcp import KaggleMCPError
+
+        try:
+            batch_probe = run_batch_probe(
+                args.probe_batch,
+                args.probe_backend,
+                out_dir=args.probe_out,
+                parallel_single_gpu=args.parallel_single_gpu,
+                kaggle_user=args.kaggle_user,
+                slug=args.kaggle_slug,
+                token=args.kaggle_token,
+            )
+        except (OSError, ValueError, KaggleMCPError) as exc:
+            parser.exit(1, f"{exc}\n")
+        print(json.dumps(batch_probe, ensure_ascii=False, indent=2))
+        return
+
+    if args.import_probe is not None:
+        if args.into is None:
+            parser.error("--import-probe requires --into REPORT_JSON")
+        from nodes.workload_probe_node import apply_probe_to_report
+
+        try:
+            probe = json.loads(args.import_probe.read_text(encoding="utf-8"))
+            report = json.loads(args.into.read_text(encoding="utf-8"))
+            updated = apply_probe_to_report(report, probe)
+            args.into.write_text(json.dumps(updated, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            parser.exit(1, f"{exc}\n")
+        print(json.dumps({"updated_report": str(args.into), "probe_status": probe.get("status")}, indent=2))
+        return
+
+    if args.generate_probe is not None:
+        from nodes.probe_codegen_node import generate_probe_script
+
+        try:
+            report = json.loads(args.generate_probe.read_text(encoding="utf-8"))
+            out_path = args.probe_out
+            if out_path.suffix != ".py":
+                out_path = out_path / f"probe_{args.generate_probe.stem}.py"
+            result = generate_probe_script(
+                report,
+                out_path=out_path,
+                experiment_id=args.experiment_id,
+                epochs=args.probe_epochs,
+                max_steps=args.probe_max_steps,
+            )
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            parser.exit(1, f"{exc}\n")
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+
     if args.plan_analysis is not None:
-        from nodes.reproduction_plan_node import reproduction_plan
+        from nodes.reproduction_plan_node import reproduction_plan, rerank_plans
 
         plans = []
         for path in args.plan_analysis:
@@ -103,14 +214,14 @@ def main():
                 plans.append(reproduction_plan(json.loads(path.read_text(encoding="utf-8"))))
             except (OSError, ValueError) as exc:
                 parser.error(f"{path}: {exc}")
-        print(json.dumps({"plans": plans}, ensure_ascii=False, indent=2))
+        print(json.dumps({"ranked_papers": rerank_plans(plans), "plans": plans}, ensure_ascii=False, indent=2))
         return
 
     if args.analyze_manifest is not None:
         from nodes.analysis_node import GeminiUnavailableError, analyze_manifest
 
         try:
-            outputs = analyze_manifest(args.analyze_manifest)
+            outputs = analyze_manifest(args.analyze_manifest, resume=args.resume)
         except GeminiUnavailableError as exc:
             parser.exit(1, f"{exc}\n")
         print(json.dumps({"analyses": [str(path) for path in outputs]}, indent=2))

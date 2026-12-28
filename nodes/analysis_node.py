@@ -1,11 +1,15 @@
 """Extract reproduction evidence for experiments in a parsed paper."""
 
 import json
+import os
 import re
+import ssl
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 from docling_core.types.doc import DoclingDocument, PictureItem, SectionHeaderItem, TableItem, TextItem
 from dotenv import load_dotenv
@@ -74,7 +78,7 @@ class ReportedResources(BaseModel):
 
 class HardwareFit(BaseModel):
     hardware: str
-    status: Literal["fits", "does_not_fit", "unknown"]
+    status: Literal["fits", "likely_fits", "does_not_fit", "unknown"]
     bottleneck: str
 
 
@@ -346,7 +350,100 @@ def extract_resources(model, batches: list[list[PaperBlock]], experiments: list[
     return list(catalog.values())
 
 
-def analysis_node(parsed_json_path: Path) -> dict:
+URL_PATTERN = re.compile(
+    r"(?:https?://|(?:www\.)?(?:github\.com|gitlab\.com|huggingface\.co)/)[^\s)>\]\"']+",
+    re.IGNORECASE,
+)
+
+
+def _ssl_context() -> ssl.SSLContext:
+    context = ssl.create_default_context()
+    system_ca = Path("/etc/ssl/certs/ca-certificates.crt")
+    if not os.getenv("SSL_CERT_FILE") and system_ca.is_file():
+        context.load_verify_locations(cafile=str(system_ca))
+    return context
+
+
+def verify_artifact_access(location: str, timeout: float = 5.0) -> dict:
+    """Check whether an HTTP(S) artifact URL is reachable."""
+    match = URL_PATTERN.search(location)
+    if not match:
+        return {"access_verified": False, "access_status": "no_url"}
+    url = match.group(0).rstrip(".,;:")
+    if not url.lower().startswith(("http://", "https://")):
+        url = f"https://{url}"
+    context = _ssl_context()
+    for method in ("HEAD", "GET"):
+        request = Request(url, method=method, headers={"User-Agent": "WhatsMyPaper/0.1"})
+        try:
+            with urlopen(request, timeout=timeout, context=context) as response:
+                code = response.status
+                return {"access_verified": 200 <= code < 400, "access_status": str(code)}
+        except HTTPError as exc:
+            exc.close()
+            if method == "HEAD" and exc.code in (403, 405):
+                continue
+            return {"access_verified": False, "access_status": str(exc.code)}
+        except (URLError, TimeoutError, ValueError) as exc:
+            return {"access_verified": False, "access_status": f"error: {type(exc).__name__}"}
+    return {"access_verified": False, "access_status": "unreachable"}
+
+
+def assess_hardware_fit(option, reported_resources: list[dict], model_fit: dict | None = None) -> dict:
+    """Evaluate target hardware fit from exact or quantitative non-target evidence."""
+    device = option.device
+    target_reports = [
+        resource for resource in reported_resources
+        if resource.get("hardware") and resource["hardware"].casefold() == device.casefold()
+        and resource.get("device_count") is not None and resource["device_count"] <= option.count
+    ]
+    if target_reports and model_fit is not None:
+        return model_fit
+
+    target_vram = option.vram_gb_per_device
+    if target_vram is not None:
+        likely_match = None
+        for resource in reported_resources:
+            src_hw = resource.get("hardware") or "unspecified hardware"
+            count = resource.get("device_count")
+            vram = resource.get("peak_vram_gb_per_device")
+            if vram is None and count == 1:
+                vram = resource.get("peak_vram_gb")
+            if vram is None:
+                continue
+            if vram > target_vram:
+                return {
+                    "hardware": device,
+                    "status": "does_not_fit",
+                    "bottleneck": (
+                        f"Reported peak VRAM ({vram:g} GB on {src_hw}) exceeds "
+                        f"{target_vram:g} GB per {device}."
+                    ),
+                }
+            if likely_match is None and vram <= target_vram - 1.0 and count is not None and count <= option.count:
+                likely_match = {
+                    "hardware": device,
+                    "status": "likely_fits",
+                    "bottleneck": (
+                        f"Estimated from {src_hw}: reported peak VRAM ({vram:g} GB) fits within "
+                        f"{target_vram:g} GB per {device}; verify precision/bf16 compatibility and runtime via pilot."
+                    ),
+                }
+        if likely_match is not None:
+            return likely_match
+
+    return {
+        "hardware": device,
+        "status": "unknown",
+        "bottleneck": "The paper does not document enough hardware or peak VRAM evidence for this target.",
+    }
+
+
+DEFAULT_GEMINI_MODEL = "gemini-4-helium"
+DEFAULT_GEMINI_TIMEOUT = 120.0
+
+
+def analysis_node(parsed_json_path: Path, *, verify_artifacts: bool = True) -> dict:
     """Analyze one Docling JSON export using Gemini."""
     hardware_options = [TARGET_HARDWARE]
     hardware = [option.model_dump(exclude_none=True) for option in hardware_options]
@@ -354,7 +451,7 @@ def analysis_node(parsed_json_path: Path) -> dict:
     context, truncated = paper_context(blocks)
     load_dotenv(Path(__file__).resolve().parents[1] / ".env")
     model = ChatGoogleGenerativeAI(
-        model="gemini-4-hydrogen", thinking_level="medium", max_retries=3,
+        model=DEFAULT_GEMINI_MODEL, thinking_level="medium", max_retries=3, timeout=DEFAULT_GEMINI_TIMEOUT,
     )
     analysis = model.with_structured_output(PaperAnalysis).invoke([
         ("system",
@@ -423,10 +520,7 @@ def analysis_node(parsed_json_path: Path) -> dict:
                 if resource["hardware"] and resource["hardware"].casefold() == device.casefold()
                 and resource["device_count"] is not None and resource["device_count"] <= option.count
             ]
-            fit = fits.get(device)
-            if fit is None or not target_reports:
-                fit = {"hardware": device, "status": "unknown",
-                       "bottleneck": "The paper does not document a run on this hardware configuration."}
+            fit = assess_hardware_fit(option, experiment["reported_resources"], fits.get(device))
             runtime = runtimes.get(device)
             if runtime is None or not any(
                 report["wall_clock_hours"] is not None
@@ -438,11 +532,15 @@ def analysis_node(parsed_json_path: Path) -> dict:
             experiment["hardware_fit"].append(fit)
             experiment["estimated_runtime"].append(runtime)
         for artifact in experiment["artifacts"]:
-            artifact["access_verified"] = False
+            if verify_artifacts:
+                artifact.update(verify_artifact_access(artifact["location"]))
+            else:
+                artifact["access_verified"] = False
+                artifact["access_status"] = "skipped"
     return {**result, "hardware_options": hardware, "context_truncated": truncated}
 
 
-def analyze_manifest(manifest_path: Path) -> list[Path]:
+def analyze_manifest(manifest_path: Path, *, resume: bool = False, verify_artifacts: bool = True) -> list[Path]:
     """Analyze available JSON exports and save one report per candidate."""
     entries = json.loads(manifest_path.read_text(encoding="utf-8"))
     parsed_entries = [entry for entry in entries if entry["status"] == "parsed"]
@@ -451,19 +549,23 @@ def analyze_manifest(manifest_path: Path) -> list[Path]:
     outputs = []
     for index, entry in enumerate(parsed_entries, start=1):
         source = manifest_path.parent / entry["json"]
+        output = output_dir / source.name
         paper_label = f"paper {index}/{len(parsed_entries)}: {entry['title'] or entry['id']}"
+        if resume and output.is_file():
+            print(f"Skipping existing report for {paper_label}", file=sys.stderr, flush=True)
+            outputs.append(output)
+            continue
         print(f"Analyzing {paper_label}", file=sys.stderr, flush=True)
         try:
-            report = analysis_node(source)
+            report = analysis_node(source, verify_artifacts=verify_artifacts)
         except ServerError as exc:
-            if exc.code != 503:
+            if exc.code not in (503, 504):
                 raise
             raise GeminiUnavailableError(
-                f"Gemini returned HTTP 503 while analyzing {paper_label}. "
+                f"Gemini returned HTTP {exc.code} while analyzing {paper_label}. "
                 f"Completed reports from this run: {len(outputs)}."
             ) from exc
         report.update(paper_id=entry["id"], title=entry["title"], pdf_url=entry["pdf_url"])
-        output = output_dir / source.name
         output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         outputs.append(output)
         print(f"Completed {paper_label}", file=sys.stderr, flush=True)
