@@ -770,7 +770,8 @@ def run_experiment_bundle(
         return {"backend": "local", "status": status, "source": cmd_str, "jobs": []}
 
     user, kernel_slug, full_slug = _resolve_kaggle_slug(runner_path, kaggle_user, slug)
-    title = kernel_slug.replace("-", " ").title()
+    base_title = kernel_slug.replace("-", " ").title()
+    title = base_title if full_slug else f"{base_title} {time.strftime('%m%d-%H%M%S')}"
     runner_source = runner_path.read_text(encoding="utf-8")
     save_resp = kaggle_mcp.save_notebook(full_slug or None, title, runner_source, token=token)
     user, kernel_slug, full_slug, version_label = _resolve_saved_ref(save_resp, user, kernel_slug)

@@ -462,6 +462,65 @@ def run_probes_auto(request: AutoProbeRequest) -> dict:
     }
 
 
+class RepushProbeRequest(BaseModel):
+    out_dir: str = "experiments/probes/auto_batch"
+    run_id: str | None = None
+    kaggle_token: str | None = None
+
+
+@app.post("/probes/repush")
+def repush_probe_bundle(request: RepushProbeRequest) -> dict:
+    from nodes.workload_probe_node import _resolve_saved_ref
+    from tools import kaggle_mcp
+
+    out_path = _resolve_workspace_path(request.out_dir)
+    runner_path = out_path / "run_batch_probe.py"
+    if not runner_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=f"No saved batch probe script found at {_to_workspace_relative(runner_path)}. Run Workload Probe once first.",
+        )
+
+    existing_ref = None
+    if request.run_id:
+        for sess in _load_run_kaggle_sessions(request.run_id):
+            if sess.get("kind") == "probe_batch" and "/" in str(sess.get("ref") or ""):
+                existing_ref = str(sess["ref"]).strip().strip("/")
+                break
+
+    ts = datetime.now(timezone.utc).strftime("%m%d-%H%M%S")
+    title = "Run Batch Probe" if existing_ref else f"Run Batch Probe {ts}"
+    runner_source = runner_path.read_text(encoding="utf-8")
+    try:
+        save_resp = kaggle_mcp.save_notebook(existing_ref, title, runner_source, token=request.kaggle_token)
+        default_user, default_slug = existing_ref.split("/", 1) if existing_ref else ("", "run-batch-probe")
+        user, slug, full_slug, _ = _resolve_saved_ref(save_resp, default_user, default_slug)
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+
+    url = save_resp.get("url") if isinstance(save_resp, dict) else None
+    if request.run_id:
+        sessions = [s for s in _load_run_kaggle_sessions(request.run_id) if s.get("ref") != full_slug]
+        sessions.insert(0, {
+            "ref": full_slug,
+            "user": user,
+            "slug": slug,
+            "url": url,
+            "kind": "probe_batch",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "imported": False,
+        })
+        _save_run_kaggle_sessions(request.run_id, sessions)
+
+    return {
+        "status": "submitted",
+        "source": full_slug,
+        "user": user,
+        "slug": slug,
+        "url": url,
+    }
+
+
 @app.post("/probes/import")
 def import_probe(request: ImportProbeRequest) -> dict:
     from nodes.workload_probe_node import apply_probe_to_report

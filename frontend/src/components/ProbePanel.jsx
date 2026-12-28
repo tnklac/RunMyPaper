@@ -17,6 +17,7 @@ export default function ProbePanel({
   const [model, setModel] = useState('');
   const [customModel, setCustomModel] = useState('');
   const [runningProbe, setRunningProbe] = useState(false);
+  const [repushing, setRepushing] = useState(false);
   const [probeResult, setProbeResult] = useState(null);
 
   // Check Kaggle Sessions
@@ -131,6 +132,29 @@ export default function ProbePanel({
       setError(`Workload probe failed: ${err.message}`);
     } finally {
       setRunningProbe(false);
+    }
+  };
+
+  const handleRepushLastBundle = async () => {
+    setError('');
+    setStatusMsg('');
+    setRepushing(true);
+    try {
+      const payload = {};
+      if (activeRunId) payload.run_id = activeRunId;
+      if (kaggleToken && kaggleToken.trim()) payload.kaggle_token = kaggleToken.trim();
+      const res = await api.repushProbeBundle(payload);
+      setProbeResult({ repush: res });
+      setStatusMsg(`Re-pushed saved bundle to Kaggle (${res.source || 'submitted'}) without re-running LLM.`);
+      if (activeRunId) {
+        const refreshed = await api.getRunKaggleSessions(activeRunId);
+        setRunSessions(Array.isArray(refreshed?.sessions) ? refreshed.sessions : []);
+      }
+      setSessionsOpen(true);
+    } catch (err) {
+      setError(`Re-push failed: ${err.message}`);
+    } finally {
+      setRepushing(false);
     }
   };
 
@@ -321,15 +345,26 @@ export default function ProbePanel({
                 onChange={(e) => onKaggleTokenChange && onKaggleTokenChange(e.target.value)}
               />
             </div>
-            <div>
+            <div className="row-actions">
               <button
                 type="submit"
                 className="btn btn-primary"
-                style={{ width: '100%' }}
-                disabled={runningProbe || selectedReports.size === 0}
+                style={{ flex: 1 }}
+                disabled={runningProbe || repushing || selectedReports.size === 0}
               >
                 {runningProbe ? 'Running Workload Probe...' : 'Run Workload Probe'}
               </button>
+              {backend === 'kaggle' && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={runningProbe || repushing}
+                  onClick={handleRepushLastBundle}
+                  title="Re-push the already generated run_batch_probe.py to Kaggle without calling LLM again"
+                >
+                  {repushing ? 'Re-pushing...' : 'Re-push Last Bundle'}
+                </button>
+              )}
             </div>
           </div>
         </form>

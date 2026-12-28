@@ -56,6 +56,8 @@ export const api = {
 
   runAutoProbe: (payload) => jsonPost('/probes/run-auto', payload),
 
+  repushProbeBundle: (payload) => jsonPost('/probes/repush', payload),
+
   importProbe: (payload) => jsonPost('/probes/import', payload),
 
   listRecentKaggleSessions: (token, limit = 10) => {
