@@ -226,15 +226,17 @@ You are an expert ML systems engineer generating a self-contained Python workloa
 Requirements for `script`:
 1. Self-contained single Python file using `argparse` with `--output-dir` (Path, required or defaulted to `./probe_output`).
 2. Before importing `transformers`, `peft`, or `datasets`, install a Kaggle `torchvision.io.VideoReader` shim so broken torchvision video extensions never crash imports. When importing `peft` without `torchao` quantization, disable incompatible `torchao` availability checks (`peft.import_utils.is_torchao_available = lambda: False` and `peft.tuners.lora.torchao.is_torchao_available = lambda: False`) to avoid Kaggle's preinstalled `torchao 0.10.0` `ImportError`.
-3. Clone the upstream GitHub repo into `/tmp/<repo>` if not already present (via `subprocess.run(["git", "clone", "--depth", "1", ...])`) and add it to `sys.path`.
-4. Disable Weights & Biases (`os.environ["WANDB_DISABLED"] = "true"`, `os.environ["WANDB_MODE"] = "disabled"`).
-5. Use `fp16` AMP (`torch.float16`), NEVER `bf16` (T4 Turing GPUs do not support native bf16). When using `fp16` AMP with PyTorch `GradScaler`, always keep model master weights and all `requires_grad=True` parameters in `torch.float32` (`model = model.float()` before PEFT/optimizer) to prevent `ValueError: Attempting to unscale FP16 gradients`.
-6. Track per-GPU VRAM for each arm using `torch.cuda.reset_peak_memory_stats()`, `torch.cuda.max_memory_allocated()`, `torch.cuda.max_memory_reserved()`, and `nvidia-smi --query-gpu=memory.used --format=csv,nounits,noheader`.
-7. Measure step timing and compute `mean_sec_per_step` and `estimated_full_minutes` for each arm.
-8. Wrap each arm in `try ... except torch.cuda.OutOfMemoryError:` to record `status: "oom"` cleanly, call `torch.cuda.empty_cache()`, and continue.
-9. Write `<output_dir>/probe_report.json` compatible with `normalize_probe()`:
+3. Clone the upstream GitHub repo into a job-private directory (e.g. `Path(args.output_dir) / "repo"` or `tempfile.mkdtemp(prefix="repo_")`) instead of a shared `/tmp/<repo>` path to prevent race conditions when parallel jobs run concurrently on GPU 0 and GPU 1, and add it to `sys.path`.
+4. Always use full Hugging Face dataset IDs with `namespace/name` (e.g. `load_dataset("nyu-mll/glue", "rte")`, never bare `"glue"`, which raises `HfUriError` on newer `huggingface_hub`).
+5. If an optional library not preinstalled on Kaggle (such as `bitsandbytes`) is needed, guard its import and auto-install via `subprocess.run([sys.executable, "-m", "pip", "install", "-q", ...], check=True)`.
+6. Disable Weights & Biases (`os.environ["WANDB_DISABLED"] = "true"`, `os.environ["WANDB_MODE"] = "disabled"`).
+7. Use `fp16` AMP (`torch.float16`), NEVER `bf16` (T4 Turing GPUs do not support native bf16). When using `fp16` AMP with PyTorch `GradScaler`, always keep model master weights and all `requires_grad=True` parameters in `torch.float32` (`model = model.float()` before PEFT/optimizer) to prevent `ValueError: Attempting to unscale FP16 gradients`.
+8. Track per-GPU VRAM for each arm using `torch.cuda.reset_peak_memory_stats()`, `torch.cuda.max_memory_allocated()`, `torch.cuda.max_memory_reserved()`, and `nvidia-smi --query-gpu=memory.used --format=csv,nounits,noheader`.
+9. Measure step timing and compute `mean_sec_per_step` and `estimated_full_minutes` for each arm.
+10. Wrap each arm in `try ... except torch.cuda.OutOfMemoryError:` to record `status: "oom"` cleanly, call `torch.cuda.empty_cache()`, and continue.
+11. Write `<output_dir>/probe_report.json` compatible with `normalize_probe()`:
    - Top-level keys: `experiment`, `paper_id`, `experiment_id`, `proposal_id` (if available), `environment` (`gpu_count`, `gpus` list of `{name, total_vram_mb}`), `settings_provenance` (`reported_in_paper` dict vs `pilot_chosen` dict), `arms` (list of dicts with `name`, `status` in `{"ok", "oom", "error"}`, `peak_vram_allocated_mb_per_gpu`, `peak_vram_reserved_mb_per_gpu`, `nvidia_smi_peak_mb_per_gpu`, `mean_sec_per_step`, `estimated_full_minutes`).
-10. Output valid, runnable Python 3.10+ code only in `script` (no markdown fences).
+12. Output valid, runnable Python 3.10+ code only in `script` (no markdown fences).
 """
 
 

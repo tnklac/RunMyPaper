@@ -20,9 +20,12 @@ from nodes.experiment_runner_node import (
     build_paper_experiment_bundle,
     generate_experiment_script,
     list_paper_experiments,
+    repair_experiment_bundle,
+    repair_experiment_script,
     run_experiment_bundle,
     select_experiment_subset,
 )
+from nodes.probe_codegen_node import PROBE_SYSTEM_PROMPT
 
 
 def _sample_report(*, with_code: bool = True, with_candidates: bool = True) -> dict:
@@ -141,8 +144,19 @@ class TestGenerateExperimentScript(unittest.TestCase):
         return model_instance
 
     def test_system_prompt_has_kaggle_requirements(self):
-        for token in ("VideoReader", "is_torchao_available", "WANDB_DISABLED", "fp16", "experiment_result.json"):
+        for token in (
+            "VideoReader",
+            "is_torchao_available",
+            "WANDB_DISABLED",
+            "fp16",
+            "experiment_result.json",
+            "nyu-mll/glue",
+            "bitsandbytes",
+            'tempfile.mkdtemp(prefix="repo_")',
+        ):
             self.assertIn(token, EXPERIMENT_SYSTEM_PROMPT)
+            if token != "experiment_result.json":
+                self.assertIn(token, PROBE_SYSTEM_PROMPT)
 
     def test_generate_with_and_without_github_url_and_syntax_check(self):
         valid_resp = GeneratedExperimentScript(
@@ -412,6 +426,211 @@ class TestCLIExperiments(unittest.TestCase):
             self.assertEqual(local_res["execution"]["status"], "ok")
             self.assertEqual(len(local_res["execution"]["jobs"]), 2)
             self.assertTrue(all(j["status"] == "ok" for j in local_res["execution"]["jobs"]))
+
+
+class TestRepairExperiments(unittest.TestCase):
+    def _mock_model(self, repaired: GeneratedExperimentScript):
+        structured = MagicMock()
+        structured.invoke.return_value = repaired
+        model_instance = MagicMock()
+        model_instance.with_structured_output.return_value = structured
+        return model_instance
+
+    def test_repair_experiment_script_overwrites_and_checks_syntax(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script_path = Path(tmp) / "1_exp-1.py"
+            script_path.write_text("print('broken')\n", encoding="utf-8")
+
+            bad_resp = GeneratedExperimentScript(
+                script="def bad(:\n",
+                gpu_requirement=1,
+                assumptions=[],
+                upstream_risks=[],
+            )
+            with patch("nodes.experiment_runner_node._load_gemini_model", return_value=self._mock_model(bad_resp)):
+                with self.assertRaises(ValueError):
+                    repair_experiment_script(script_path, "SyntaxError")
+            self.assertEqual(script_path.read_text(encoding="utf-8"), "print('broken')\n")
+
+            good_resp = GeneratedExperimentScript(
+                script="import argparse\nprint('fixed')\n",
+                gpu_requirement=2,
+                assumptions=["needs 2 GPUs"],
+                upstream_risks=["tight VRAM"],
+            )
+            mock_model = self._mock_model(good_resp)
+            long_log = "X" * 5000 + "TAIL_ERR"
+            with patch("nodes.experiment_runner_node._load_gemini_model", return_value=mock_model):
+                res = repair_experiment_script(script_path, long_log, model_name="gpt-4.1")
+
+            self.assertEqual(script_path.read_text(encoding="utf-8"), "import argparse\nprint('fixed')\n")
+            self.assertEqual(res["script_path"], str(script_path))
+            self.assertEqual(res["gpu_requirement"], 2)
+            self.assertEqual(res["assumptions"], ["needs 2 GPUs"])
+            self.assertEqual(res["upstream_risks"], ["tight VRAM"])
+            invoked_msgs = mock_model.with_structured_output.return_value.invoke.call_args[0][0]
+            human_payload = json.loads(invoked_msgs[1][1])
+            self.assertEqual(len(human_payload["error_log_tail"]), 4000)
+            self.assertTrue(human_payload["error_log_tail"].endswith("TAIL_ERR"))
+
+    def test_repair_experiment_bundle_only_failed_and_all_and_zero_failed(self):
+        report = _sample_report(with_code=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle_dir = Path(tmp) / "bundle"
+
+            def fake_gen(rep, exp_id, *, out_path, **kwargs):
+                Path(out_path).write_text(f"print('{exp_id}')\n", encoding="utf-8")
+                return {"script_path": str(out_path), "gpu_requirement": 1, "assumptions": [], "upstream_risks": []}
+
+            build_paper_experiment_bundle(
+                report,
+                experiment_ids=["exp-1", "exp-2", "exp-3"],
+                out_dir=bundle_dir,
+                generate_fn=fake_gen,
+                max_parallel_gpus=2,
+                optimize_order=True,
+            )
+
+            # 1) Zero failed jobs -> repair_fn not called
+            ok_report_path = Path(tmp) / "ok_report.json"
+            ok_report_path.write_text(json.dumps({
+                "jobs": [
+                    {"experiment_id": "exp-1", "status": "ok"},
+                    {"experiment_id": "exp-2", "status": "ok"},
+                    {"experiment_id": "exp-3", "status": "ok"},
+                ]
+            }), encoding="utf-8")
+            spy_repair = MagicMock()
+            zero_res = repair_experiment_bundle(bundle_dir, ok_report_path, repair_fn=spy_repair)
+            spy_repair.assert_not_called()
+            self.assertEqual(zero_res["repaired_experiment_ids"], [])
+            self.assertEqual(zero_res["skipped_ok_experiment_ids"], ["exp-1", "exp-2", "exp-3"])
+            self.assertEqual(zero_res["rebuilt_job_count"], 0)
+
+            # 2) Partial failure with only_failed=True
+            fail_report_path = Path(tmp) / "fail_report.json"
+            fail_report_path.write_text(json.dumps({
+                "jobs": [
+                    {"experiment_id": "exp-1", "status": "ok"},
+                    {"experiment_id": "exp-2", "status": "error", "error": "HfUriError: glue", "stderr_tail": "trace"},
+                    {"experiment_id": "exp-3", "status": "oom", "result": {"error": "CUDA OOM"}},
+                ]
+            }), encoding="utf-8")
+
+            repaired_calls = []
+
+            def fake_repair(script_path, error_log, **kwargs):
+                repaired_calls.append((Path(script_path).name, error_log))
+                Path(script_path).write_text("print('repaired')\n", encoding="utf-8")
+                return {
+                    "script_path": str(script_path),
+                    "gpu_requirement": 2 if "exp-2" in str(script_path) else 1,
+                    "assumptions": ["fixed"],
+                    "upstream_risks": [],
+                }
+
+            res_only_failed = repair_experiment_bundle(bundle_dir, fail_report_path, repair_fn=fake_repair, only_failed=True)
+            self.assertEqual(res_only_failed["repaired_experiment_ids"], ["exp-2", "exp-3"])
+            self.assertEqual(res_only_failed["skipped_ok_experiment_ids"], ["exp-1"])
+            self.assertEqual(res_only_failed["rebuilt_job_count"], 2)
+            self.assertEqual([c[0] for c in repaired_calls], ["2_exp-2.py", "3_exp-3.py"])
+            self.assertIn("HfUriError: glue", repaired_calls[0][1])
+            self.assertIn("CUDA OOM", repaired_calls[1][1])
+
+            manifest_updated = json.loads((bundle_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
+            by_id = {j["experiment_id"]: j for j in manifest_updated["jobs"]}
+            self.assertEqual(by_id["exp-2"]["gpu_requirement"], 2)
+
+            runner_src = (bundle_dir / "run_experiments.py").read_text(encoding="utf-8")
+            compile(runner_src, "run_experiments.py", "exec")
+            self.assertIn('"exp-2"', runner_src)
+            self.assertIn('"exp-3"', runner_src)
+            self.assertNotIn('"exp-1"', runner_src)
+
+            # 3) only_failed=False includes all manifest jobs in rebuilt runner
+            res_all = repair_experiment_bundle(bundle_dir, fail_report_path, repair_fn=fake_repair, only_failed=False)
+            self.assertEqual(res_all["rebuilt_job_count"], 3)
+            runner_all_src = (bundle_dir / "run_experiments.py").read_text(encoding="utf-8")
+            self.assertIn('"exp-1"', runner_all_src)
+            self.assertIn('"exp-2"', runner_all_src)
+            self.assertIn('"exp-3"', runner_all_src)
+
+    def test_cli_repair_experiments_from_report(self):
+        report = _sample_report(with_code=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bundle_dir = tmp_path / "bundle"
+
+            def fake_gen(rep, exp_id, *, out_path, **kwargs):
+                Path(out_path).write_text("print('init')\n", encoding="utf-8")
+                return {"script_path": str(out_path), "gpu_requirement": 1, "assumptions": [], "upstream_risks": []}
+
+            build_paper_experiment_bundle(
+                report,
+                experiment_ids=["exp-1", "exp-3"],
+                out_dir=bundle_dir,
+                generate_fn=fake_gen,
+            )
+            exec_report_path = tmp_path / "experiments_report.json"
+            exec_report_path.write_text(json.dumps({
+                "jobs": [
+                    {"experiment_id": "exp-1", "status": "ok"},
+                    {"experiment_id": "exp-3", "status": "error", "error": "ModuleNotFoundError: bitsandbytes"},
+                ]
+            }), encoding="utf-8")
+
+            fixed_script = (
+                "import argparse, json\n"
+                "from pathlib import Path\n"
+                "p = argparse.ArgumentParser()\n"
+                "p.add_argument('--output-dir', type=Path, required=True)\n"
+                "a = p.parse_args()\n"
+                "a.output_dir.mkdir(parents=True, exist_ok=True)\n"
+                "(a.output_dir / 'experiment_result.json').write_text(json.dumps({'status': 'ok', 'metrics': {'acc': 1.0}}))\n"
+            )
+            mock_model = self._mock_model(GeneratedExperimentScript(
+                script=fixed_script,
+                gpu_requirement=1,
+                assumptions=[],
+                upstream_risks=[],
+            ))
+
+            # export_only mode
+            buf_export = io.StringIO()
+            with patch("nodes.experiment_runner_node._load_gemini_model", return_value=mock_model) as mock_loader, \
+                 patch.object(sys, "argv", [
+                     "main.py",
+                     "--repair-experiments", str(bundle_dir),
+                     "--from-report", str(exec_report_path),
+                     "--model", "gpt-4.1",
+                 ]), \
+                 redirect_stdout(buf_export):
+                main()
+            mock_loader.assert_called_once_with("gpt-4.1", 120.0)
+            out_export = json.loads(buf_export.getvalue())
+            self.assertEqual(out_export["repair"]["repaired_experiment_ids"], ["exp-3"])
+            self.assertEqual(out_export["repair"]["rebuilt_job_count"], 1)
+            self.assertNotIn("run", out_export)
+
+            # local mode runs rebuilt runner and includes "run"
+            buf_local = io.StringIO()
+            with patch("nodes.experiment_runner_node._load_gemini_model", return_value=mock_model), \
+                 patch.dict(os.environ, {"EXPERIMENT_RUNNER_FORCE_GPU_COUNT": "1"}), \
+                 patch.object(sys, "argv", [
+                     "main.py",
+                     "--repair-experiments", str(bundle_dir),
+                     "--from-report", str(exec_report_path),
+                     "--probe-backend", "local",
+                     "--repair-all-in-runner",
+                 ]), \
+                 redirect_stdout(buf_local):
+                main()
+            out_local = json.loads(buf_local.getvalue())
+            self.assertEqual(out_local["repair"]["rebuilt_job_count"], 2)
+            self.assertEqual(out_local["run"]["backend"], "local")
+            self.assertEqual(out_local["run"]["status"], "ok")
+            self.assertEqual(len(out_local["run"]["jobs"]), 2)
+            self.assertTrue(all(j["status"] == "ok" for j in out_local["run"]["jobs"]))
 
 
 if __name__ == "__main__":

@@ -47,13 +47,15 @@ You are an expert ML systems engineer generating a self-contained Python experim
 Requirements for `script`:
 1. Self-contained single Python file using `argparse` with `--output-dir` (Path, required or defaulted to `./experiment_output`).
 2. Before importing `transformers`, `peft`, or `datasets`, install a Kaggle `torchvision.io.VideoReader` shim so broken torchvision video extensions never crash imports. When importing `peft` without `torchao` quantization, disable incompatible `torchao` availability checks (`peft.import_utils.is_torchao_available = lambda: False` and `peft.tuners.lora.torchao.is_torchao_available = lambda: False`) to avoid Kaggle's preinstalled `torchao 0.10.0` `ImportError`.
-3. If `repo_context` / `code_url` is provided, clone the upstream GitHub repo into `/tmp/<repo>` if not already present (via `subprocess.run(["git", "clone", "--depth", "1", ...])`) and add it to `sys.path`. If `code_url` is None (`repo_context` is None), generate a self-contained reproduction script grounded in the paper's `proposal` and `required_runs`.
-4. Disable Weights & Biases (`os.environ["WANDB_DISABLED"] = "true"`, `os.environ["WANDB_MODE"] = "disabled"`).
-5. Use `fp16` AMP (`torch.float16`), NEVER `bf16` (T4 Turing GPUs do not support native bf16). When using `fp16` AMP with PyTorch `GradScaler`, always keep model master weights and all `requires_grad=True` parameters in `torch.float32` (`model = model.float()` before PEFT/optimizer) to prevent `ValueError: Attempting to unscale FP16 gradients`.
-6. Wrap execution in `try ... except torch.cuda.OutOfMemoryError:` (and general exception handling) to record `status: "oom"` or `"error"` cleanly, call `torch.cuda.empty_cache()`, and still write `<output_dir>/experiment_result.json`.
-7. Write `<output_dir>/experiment_result.json` with keys: `experiment_id`, `paper_id`, `status` (`"ok"`, `"oom"`, or `"error"`), `metrics` (dict), `peak_vram_mb_per_gpu`, `elapsed_sec`, `settings_used` (dict).
-8. Set `gpu_requirement` to `2` only if the experiment explicitly requires multi-GPU / DataParallel / DDP / 2x GPU, otherwise `1`.
-9. Output valid, runnable Python 3.10+ code only in `script` (no markdown fences).
+3. If `repo_context` / `code_url` is provided, clone the upstream GitHub repo into a job-private directory (e.g. `Path(args.output_dir) / "repo"` or `tempfile.mkdtemp(prefix="repo_")`) instead of a shared `/tmp/<repo>` path to prevent race conditions when parallel jobs run concurrently on GPU 0 and GPU 1, and add it to `sys.path`. If `code_url` is None (`repo_context` is None), generate a self-contained reproduction script grounded in the paper's `proposal` and `required_runs`.
+4. Always use full Hugging Face dataset IDs with `namespace/name` (e.g. `load_dataset("nyu-mll/glue", "rte")`, never bare `"glue"`, which raises `HfUriError` on newer `huggingface_hub`).
+5. If an optional library not preinstalled on Kaggle (such as `bitsandbytes`) is needed, guard its import and auto-install via `subprocess.run([sys.executable, "-m", "pip", "install", "-q", ...], check=True)`.
+6. Disable Weights & Biases (`os.environ["WANDB_DISABLED"] = "true"`, `os.environ["WANDB_MODE"] = "disabled"`).
+7. Use `fp16` AMP (`torch.float16`), NEVER `bf16` (T4 Turing GPUs do not support native bf16). When using `fp16` AMP with PyTorch `GradScaler`, always keep model master weights and all `requires_grad=True` parameters in `torch.float32` (`model = model.float()` before PEFT/optimizer) to prevent `ValueError: Attempting to unscale FP16 gradients`.
+8. Wrap execution in `try ... except torch.cuda.OutOfMemoryError:` (and general exception handling) to record `status: "oom"` or `"error"` cleanly, call `torch.cuda.empty_cache()`, and still write `<output_dir>/experiment_result.json`.
+9. Write `<output_dir>/experiment_result.json` with keys: `experiment_id`, `paper_id`, `status` (`"ok"`, `"oom"`, or `"error"`), `metrics` (dict), `peak_vram_mb_per_gpu`, `elapsed_sec`, `settings_used` (dict).
+10. Set `gpu_requirement` to `2` only if the experiment explicitly requires multi-GPU / DataParallel / DDP / 2x GPU, otherwise `1`.
+11. Output valid, runnable Python 3.10+ code only in `script` (no markdown fences).
 """
 
 
@@ -548,6 +550,173 @@ def build_paper_experiment_bundle(
         encoding="utf-8",
     )
     return manifest
+
+
+def repair_experiment_script(
+    script_path: Path | str,
+    error_log: str,
+    *,
+    model_name: str | None = None,
+    timeout: float = DEFAULT_GEMINI_TIMEOUT,
+) -> dict:
+    """Repair an existing experiment script using the tail of an error log."""
+    dest = Path(script_path)
+    existing_script = dest.read_text(encoding="utf-8")
+    tail_log = error_log[-4000:]
+
+    model = _load_gemini_model(model_name, timeout)
+    repaired = model.with_structured_output(GeneratedExperimentScript).invoke([
+        ("system", EXPERIMENT_SYSTEM_PROMPT + "\nFix the failing experiment script based on the provided error log while preserving all experiment_result.json requirements."),
+        ("human", json.dumps({"existing_script": existing_script, "error_log_tail": tail_log}, ensure_ascii=False)),
+    ])
+
+    _validate_python_syntax(repaired.script, str(dest))
+    dest.write_text(repaired.script, encoding="utf-8")
+
+    return {
+        "script_path": str(dest),
+        "gpu_requirement": repaired.gpu_requirement,
+        "assumptions": repaired.assumptions,
+        "upstream_risks": repaired.upstream_risks,
+    }
+
+
+def _collect_job_error_log(job: dict) -> str:
+    parts: list[str] = []
+    if job.get("error"):
+        parts.append(str(job["error"]))
+    res = job.get("result")
+    if isinstance(res, dict) and res.get("error"):
+        parts.append(str(res["error"]))
+    if job.get("stderr_tail"):
+        parts.append(f"--- stderr_tail ---\n{job['stderr_tail']}")
+    if job.get("stdout_tail"):
+        parts.append(f"--- stdout_tail ---\n{job['stdout_tail']}")
+    if not parts:
+        parts.append(f"Job failed with status={job.get('status')!r}, returncode={job.get('returncode')!r}")
+    return "\n".join(parts)
+
+
+def repair_experiment_bundle(
+    bundle_dir: Path | str,
+    report_path: Path | str,
+    *,
+    repair_fn=None,
+    only_failed: bool = True,
+    model_name: str | None = None,
+    timeout: float = DEFAULT_GEMINI_TIMEOUT,
+) -> dict:
+    """Repair failed jobs from an experiments_report.json and rebuild run_experiments.py."""
+    bundle_path = Path(bundle_dir)
+    manifest_path = bundle_path / "bundle_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    report = json.loads(Path(report_path).read_text(encoding="utf-8"))
+
+    report_jobs = report.get("jobs") or []
+    ok_ids = [j["experiment_id"] for j in report_jobs if j.get("status") == "ok" and j.get("experiment_id")]
+    failed_jobs = [j for j in report_jobs if j.get("status") != "ok"]
+
+    if not failed_jobs:
+        return {
+            "bundle_dir": str(bundle_path),
+            "runner_script": str(manifest.get("runner_script") or (bundle_path / "run_experiments.py")),
+            "repaired_experiment_ids": [],
+            "skipped_ok_experiment_ids": ok_ids,
+            "rebuilt_job_count": 0,
+            "details": [],
+        }
+
+    manifest_jobs = manifest.get("jobs") or []
+    manifest_by_id = {
+        m["experiment_id"]: m
+        for m in manifest_jobs
+        if isinstance(m, dict) and m.get("experiment_id")
+    }
+
+    repair = repair_fn or repair_experiment_script
+    repaired_ids: list[str] = []
+    details: list[dict] = []
+    failed_runner_jobs: list[dict] = []
+
+    for idx, job in enumerate(failed_jobs, start=1):
+        exp_id = job.get("experiment_id")
+        m_entry = manifest_by_id.get(exp_id) if exp_id else None
+        if m_entry and m_entry.get("script_path"):
+            script_path = Path(m_entry["script_path"])
+        elif job.get("script"):
+            script_path = bundle_path / "scripts" / job["script"]
+        else:
+            raise ValueError(f"Cannot locate script for failed job {exp_id!r}")
+
+        error_log = _collect_job_error_log(job)
+        meta = repair(script_path, error_log, model_name=model_name, timeout=timeout)
+
+        gpu_req = (
+            int(meta["gpu_requirement"])
+            if isinstance(meta, dict) and meta.get("gpu_requirement") is not None
+            else int((m_entry or job).get("gpu_requirement", 1))
+        )
+        if m_entry is not None:
+            m_entry["gpu_requirement"] = gpu_req
+            if isinstance(meta, dict):
+                if "assumptions" in meta:
+                    m_entry["assumptions"] = meta["assumptions"]
+                if "upstream_risks" in meta:
+                    m_entry["upstream_risks"] = meta["upstream_risks"]
+
+        if exp_id:
+            repaired_ids.append(exp_id)
+        details.append({
+            "experiment_id": exp_id,
+            "previous_status": job.get("status"),
+            **(meta if isinstance(meta, dict) else {"script_path": str(script_path)}),
+        })
+        failed_runner_jobs.append({
+            "experiment_id": exp_id,
+            "script_path": script_path,
+            "gpu_requirement": gpu_req,
+            "estimated_minutes": (m_entry or {}).get("estimated_minutes"),
+            "priority": int((m_entry or job).get("priority", idx)),
+        })
+
+    if only_failed:
+        runner_jobs = failed_runner_jobs
+    else:
+        runner_jobs = [
+            {
+                "experiment_id": m["experiment_id"],
+                "script_path": Path(m["script_path"]),
+                "gpu_requirement": int(m.get("gpu_requirement", 1)),
+                "estimated_minutes": m.get("estimated_minutes"),
+                "priority": int(m.get("priority", i)),
+            }
+            for i, m in enumerate(manifest_jobs, start=1)
+        ]
+
+    runner_source = build_optimized_experiment_runner(
+        runner_jobs,
+        max_parallel_gpus=int(manifest.get("max_parallel_gpus", 2)),
+        optimize_order=bool(manifest.get("optimize_order", False)),
+        paper_id=manifest.get("paper_id"),
+    )
+    runner_path = bundle_path / "run_experiments.py"
+    _validate_python_syntax(runner_source, str(runner_path))
+    runner_path.write_text(runner_source, encoding="utf-8")
+
+    manifest["runner_script"] = str(runner_path)
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    return {
+        "bundle_dir": str(bundle_path),
+        "runner_script": str(runner_path),
+        "repaired_experiment_ids": repaired_ids,
+        "skipped_ok_experiment_ids": ok_ids,
+        "rebuilt_job_count": len(runner_jobs),
+        "details": details,
+    }
 
 
 def run_experiment_bundle(

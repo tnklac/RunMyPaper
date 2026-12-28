@@ -115,6 +115,10 @@ def main():
         "--build-experiments", type=Path, metavar="REPORT_JSON",
         help="Build (and optionally run) a subset of experiments from a saved analysis report.",
     )
+    analysis_mode.add_argument(
+        "--repair-experiments", type=Path, metavar="BUNDLE_DIR",
+        help="Repair failed experiment scripts in an existing bundle from an experiments_report.json.",
+    )
     parser.add_argument(
         "--probe-backend", choices=("kaggle", "local", "export_only"), default="export_only",
         help="Workload probe backend (default: export_only).",
@@ -147,6 +151,14 @@ def main():
     parser.add_argument(
         "--experiments-out", type=Path, default=Path("experiments_bundle"), metavar="DIR",
         help="Output directory for experiment scripts and unified runner.",
+    )
+    parser.add_argument(
+        "--from-report", type=Path, metavar="REPORT_JSON",
+        help="Path to experiments_report.json for --repair-experiments.",
+    )
+    parser.add_argument(
+        "--repair-all-in-runner", action="store_true",
+        help="With --repair-experiments, include all manifest jobs in rebuilt run_experiments.py (not only failed ones).",
     )
     parser.add_argument("--probe-epochs", type=int, default=1, help="Epochs for --generate-probe (default: 1).")
     parser.add_argument("--probe-max-steps", type=int, default=20, help="Max steps per arm for --generate-probe (default: 20).")
@@ -265,6 +277,34 @@ def main():
                     manifest["runner_script"],
                     args.probe_backend,
                     out_dir=args.experiments_out,
+                    kaggle_user=args.kaggle_user,
+                    slug=args.kaggle_slug,
+                    token=args.kaggle_token,
+                )
+        except (OSError, ValueError, json.JSONDecodeError, KaggleMCPError) as exc:
+            parser.exit(1, f"{exc}\n")
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    if args.repair_experiments is not None:
+        if args.from_report is None:
+            parser.error("--repair-experiments requires --from-report REPORT_JSON")
+        from nodes.experiment_runner_node import repair_experiment_bundle, run_experiment_bundle
+        from tools.kaggle_mcp import KaggleMCPError
+
+        try:
+            repair_summary = repair_experiment_bundle(
+                args.repair_experiments,
+                args.from_report,
+                only_failed=not args.repair_all_in_runner,
+                model_name=args.model,
+            )
+            payload = {"repair": repair_summary}
+            if args.probe_backend in ("local", "kaggle") and repair_summary["repaired_experiment_ids"]:
+                payload["run"] = run_experiment_bundle(
+                    repair_summary["runner_script"],
+                    args.probe_backend,
+                    out_dir=args.repair_experiments,
                     kaggle_user=args.kaggle_user,
                     slug=args.kaggle_slug,
                     token=args.kaggle_token,
