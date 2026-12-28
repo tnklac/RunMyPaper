@@ -370,11 +370,13 @@ export default function App() {
               className="flow-section reveal-in"
             >
               <ProbePanel
+                activeRunId={activeRunId}
                 activeReportPath={activeReportPath}
                 availableReports={availableReports}
                 rankedPapers={rankedPapers}
                 kaggleToken={kaggleToken}
                 onKaggleTokenChange={setKaggleToken}
+                onProbesImported={() => activeRunId && setPlanRefreshTrigger((n) => n + 1)}
               />
             </section>
           )}

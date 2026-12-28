@@ -3,11 +3,13 @@ import { api } from '../api.js';
 import { JsonPreview, ModelSelector, StatusPill, resolveModelValue } from './common.jsx';
 
 export default function ProbePanel({
+  activeRunId = '',
   activeReportPath,
   availableReports = [],
   rankedPapers = [],
   kaggleToken = '',
   onKaggleTokenChange,
+  onProbesImported,
 }) {
   const [selectedReports, setSelectedReports] = useState(() => new Set(availableReports));
   const [backend, setBackend] = useState('kaggle');
@@ -19,9 +21,11 @@ export default function ProbePanel({
 
   // Check Kaggle Sessions
   const [sessionsOpen, setSessionsOpen] = useState(false);
+  const [runSessions, setRunSessions] = useState([]);
   const [recentSessions, setRecentSessions] = useState([]);
   const [loadingSessions, setLoadingSessions] = useState(false);
   const [checkingKaggle, setCheckingKaggle] = useState(false);
+  const [importingSessionRef, setImportingSessionRef] = useState('');
   const [kaggleSession, setKaggleSession] = useState(null);
 
   // Advanced: Import Probe JSON
@@ -41,6 +45,28 @@ export default function ProbePanel({
       setSelectedReports(new Set());
     }
   }, [availableReports]);
+
+  const fetchRunSessions = async (runId) => {
+    if (!runId) {
+      setRunSessions([]);
+      return;
+    }
+    try {
+      const res = await api.getRunKaggleSessions(runId);
+      const list = Array.isArray(res?.sessions) ? res.sessions : [];
+      setRunSessions(list);
+      if (list.length > 0) {
+        setSessionsOpen(true);
+      }
+    } catch {
+      // keep existing UI quiet on background session lookup
+    }
+  };
+
+  useEffect(() => {
+    setKaggleSession(null);
+    fetchRunSessions(activeRunId);
+  }, [activeRunId]);
 
   useEffect(() => {
     if (activeReportPath) {
@@ -80,7 +106,9 @@ export default function ProbePanel({
         max_steps: probeBudget === 'quick' ? 20 : 50,
         backend,
         parallel_single_gpu: true,
+        wait: backend === 'kaggle' ? false : true,
       };
+      if (activeRunId) payload.run_id = activeRunId;
       const resolvedModel = resolveModelValue(model, customModel);
       if (resolvedModel) payload.model = resolvedModel;
       if (kaggleToken && kaggleToken.trim()) {
@@ -95,6 +123,10 @@ export default function ProbePanel({
           skipCount > 0 ? `, ${skipCount} skipped` : ''
         }).`
       );
+      if (activeRunId) {
+        await fetchRunSessions(activeRunId);
+        setSessionsOpen(true);
+      }
     } catch (err) {
       setError(`Workload probe failed: ${err.message}`);
     } finally {
@@ -131,6 +163,35 @@ export default function ProbePanel({
       setError(`Kaggle session check failed: ${err.message}`);
     } finally {
       setCheckingKaggle(false);
+    }
+  };
+
+  const handleImportSession = async (user, slug) => {
+    if (!activeRunId) {
+      setError('Select an active run before importing Kaggle session results.');
+      return;
+    }
+    const ref = `${user}/${slug}`;
+    setError('');
+    setStatusMsg('');
+    setImportingSessionRef(ref);
+    try {
+      const res = await api.importKaggleSession(user, slug, {
+        run_id: activeRunId,
+        token: kaggleToken && kaggleToken.trim() ? kaggleToken.trim() : undefined,
+      });
+      const count = res?.imported_count ?? 0;
+      setStatusMsg(
+        `Imported ${count} probe result${count === 1 ? '' : 's'} and updated Ranked Papers.`
+      );
+      await fetchRunSessions(activeRunId);
+      if (onProbesImported) {
+        onProbesImported();
+      }
+    } catch (err) {
+      setError(`Import Kaggle session failed: ${err.message}`);
+    } finally {
+      setImportingSessionRef('');
     }
   };
 
@@ -302,32 +363,76 @@ export default function ProbePanel({
                 Inspect recent Kaggle kernel runs &amp; logs using your Kaggle API Key above.
               </span>
             </div>
-            <div className="row-actions">
+            {(sessionsOpen || runSessions.length > 0 || recentSessions.length > 0) && (
               <button
                 type="button"
-                className="btn btn-secondary btn-sm"
-                disabled={loadingSessions || checkingKaggle}
-                onClick={handleLoadMySessions}
+                className="btn btn-ghost btn-sm"
+                onClick={() => setSessionsOpen((v) => !v)}
               >
-                {loadingSessions ? 'Loading...' : 'Check Recent Sessions'}
+                {sessionsOpen ? 'Hide' : 'Show'}
               </button>
-              {recentSessions.length > 0 && (
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() => setSessionsOpen((v) => !v)}
-                >
-                  {sessionsOpen ? 'Hide' : 'Show'}
-                </button>
-              )}
+            )}
+          </div>
+
+          {sessionsOpen && runSessions.length > 0 && (
+            <div className="mt-sm">
+              <div className="subpanel-title" style={{ fontSize: '0.85rem' }}>
+                Saved Sessions for This Run
+              </div>
+              <div className="panel-stack" style={{ gap: 10 }}>
+                {runSessions.map((item) => {
+                  const itemRef = item.ref || `${item.user}/${item.slug}`;
+                  const isImportingThis = importingSessionRef === itemRef;
+                  return (
+                    <div key={itemRef} className="row-between">
+                      <div>
+                        <div className="row-actions" style={{ alignItems: 'center' }}>
+                          <span className="mono">{itemRef}</span>
+                          {item.imported && <StatusPill status="ok" label="imported" />}
+                        </div>
+                        {item.created_at && (
+                          <div className="muted-sm">{item.created_at}</div>
+                        )}
+                      </div>
+                      <div className="row-actions">
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          disabled={checkingKaggle || Boolean(importingSessionRef)}
+                          onClick={() => handleCheckSessionItem(item)}
+                        >
+                          Check
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-secondary"
+                          disabled={!activeRunId || checkingKaggle || Boolean(importingSessionRef)}
+                          onClick={() => handleImportSession(item.user, item.slug)}
+                        >
+                          {isImportingThis ? 'Importing...' : 'Download & Import'}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
+          )}
+
+          <div className="mt-sm">
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={loadingSessions || checkingKaggle}
+              onClick={handleLoadMySessions}
+            >
+              {loadingSessions ? 'Loading...' : 'Load All My Kaggle Sessions'}
+            </button>
           </div>
 
           {sessionsOpen && (
             <div className="mt-sm">
-              {recentSessions.length === 0 ? (
-                <p className="muted-sm">No recent sessions found.</p>
-              ) : (
+              {recentSessions.length > 0 && (
                 <div className="panel-stack" style={{ gap: 10 }}>
                   {recentSessions.map((item) => (
                     <div key={item.ref} className="row-between">
@@ -354,13 +459,29 @@ export default function ProbePanel({
                     <span className="mono">
                       {kaggleSession.user}/{kaggleSession.slug}
                     </span>
-                    <StatusPill
-                      status={
-                        typeof kaggleSession.status === 'string'
-                          ? kaggleSession.status
-                          : kaggleSession.status?.status || 'queued'
-                      }
-                    />
+                    <div className="row-actions" style={{ alignItems: 'center' }}>
+                      <StatusPill
+                        status={
+                          typeof kaggleSession.status === 'string'
+                            ? kaggleSession.status
+                            : kaggleSession.status?.status || 'queued'
+                        }
+                      />
+                      {activeRunId && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-secondary"
+                          disabled={Boolean(importingSessionRef)}
+                          onClick={() =>
+                            handleImportSession(kaggleSession.user, kaggleSession.slug)
+                          }
+                        >
+                          {importingSessionRef === `${kaggleSession.user}/${kaggleSession.slug}`
+                            ? 'Importing...'
+                            : 'Download & Import into Run'}
+                        </button>
+                      )}
+                    </div>
                   </div>
                   {Array.isArray(kaggleSession.files) && kaggleSession.files.length > 0 && (
                     <div className="muted-sm mb-xs">

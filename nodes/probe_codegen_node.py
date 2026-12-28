@@ -189,21 +189,24 @@ def select_probe_target(report: dict, experiment_id: str | None = None) -> dict:
         if chosen is None:
             raise ValueError(f"Experiment {experiment_id!r} not found in reproduction plan.")
         code_url = _first_github_code_url(chosen)
-        if code_url is None:
-            raise ValueError(f"Experiment {experiment_id!r} has no GitHub code artifact.")
     else:
+        if not candidates:
+            raise ValueError("No candidate experiments found in report.")
         suggested = plan.get("suggested_experiment_ids") or []
         order = {exp_id: idx for idx, exp_id in enumerate(suggested)}
         ordered = sorted(candidates, key=lambda c: order.get(c.get("experiment_id"), len(order)))
 
-        with_proposal = [c for c in ordered if c.get("proposals") and _first_github_code_url(c)]
+        with_proposal_code = [c for c in ordered if c.get("proposals") and _first_github_code_url(c)]
         with_code = [c for c in ordered if _first_github_code_url(c)]
-        if with_proposal:
-            chosen = with_proposal[0]
+        with_proposal = [c for c in ordered if c.get("proposals")]
+        if with_proposal_code:
+            chosen = with_proposal_code[0]
         elif with_code:
             chosen = with_code[0]
+        elif with_proposal:
+            chosen = with_proposal[0]
         else:
-            raise ValueError("No candidate experiment with a GitHub code artifact found in report.")
+            chosen = ordered[0]
         code_url = _first_github_code_url(chosen)
 
     proposals = chosen.get("proposals") or []
@@ -274,7 +277,7 @@ def generate_probe_script(
 ) -> dict:
     """Generate and syntax-check a self-contained workload probe script from an analysis report."""
     target = select_probe_target(report, experiment_id=experiment_id)
-    if repo_context is None:
+    if repo_context is None and target.get("code_url"):
         repo_context = fetch_github_repo_context(target["code_url"])
 
     payload = {

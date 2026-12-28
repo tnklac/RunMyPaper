@@ -1,6 +1,7 @@
 """CLI and HTTP API for the paper search workflow."""
 
 import argparse
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 from typing import Literal
@@ -121,6 +122,13 @@ class AutoProbeRequest(BaseModel):
     model: str | None = None
     kaggle_token: str | None = None
     out_dir: str = "experiments/probes/auto_batch"
+    run_id: str | None = None
+    wait: bool | None = None
+
+
+class ImportKaggleSessionRequest(BaseModel):
+    run_id: str
+    token: str | None = None
 
 
 class ImportProbeRequest(BaseModel):
@@ -175,6 +183,24 @@ def run_manifest(run_id: str) -> Path:
     if run.parent != root or run.name != run_id or manifest.is_symlink() or not manifest.is_file():
         raise HTTPException(status_code=404, detail="PDF parsing run not found.")
     return manifest
+
+
+def _run_kaggle_sessions_path(run_id: str) -> Path:
+    return run_manifest(run_id).parent / "kaggle_sessions.json"
+
+
+def _load_run_kaggle_sessions(run_id: str) -> list[dict]:
+    path = _run_kaggle_sessions_path(run_id)
+    if not path.is_file():
+        return []
+    data = _read_json_file(path)
+    return data if isinstance(data, list) else []
+
+
+def _save_run_kaggle_sessions(run_id: str, sessions: list[dict]) -> Path:
+    path = _run_kaggle_sessions_path(run_id)
+    path.write_text(json.dumps(sessions, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return path
 
 
 @app.get("/papers/runs/{run_id}")
@@ -395,6 +421,12 @@ def run_probes_auto(request: AutoProbeRequest) -> dict:
             detail="No probe scripts were generated from the provided reports.",
         )
 
+    effective_wait = (
+        False
+        if (request.wait is None and request.backend == "kaggle")
+        else bool(True if request.wait is None else request.wait)
+    )
+
     try:
         batch_result = run_batch_probe(
             generated_scripts,
@@ -402,9 +434,26 @@ def run_probes_auto(request: AutoProbeRequest) -> dict:
             out_dir=out_path,
             parallel_single_gpu=request.parallel_single_gpu,
             token=request.kaggle_token,
+            wait=effective_wait,
         )
     except Exception as exc:
         _raise_pipeline_http_error(exc)
+
+    if request.backend == "kaggle" and request.run_id and "/" in str(batch_result.get("source") or ""):
+        source = str(batch_result["source"]).strip().strip("/")
+        user, slug = source.split("/", 1)
+        sessions = [s for s in _load_run_kaggle_sessions(request.run_id) if s.get("ref") != source]
+        sessions.insert(0, {
+            "ref": source,
+            "user": user,
+            "slug": slug,
+            "url": batch_result.get("url"),
+            "kind": "probe_batch",
+            "report_paths": request.report_paths,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "imported": False,
+        })
+        _save_run_kaggle_sessions(request.run_id, sessions)
 
     return {
         "generated": generated,
@@ -459,6 +508,11 @@ def list_recent_kaggle_sessions(limit: int = 10, token: str | None = None) -> di
     return {"sessions": sessions}
 
 
+@app.get("/papers/runs/{run_id}/kaggle-sessions")
+def list_run_kaggle_sessions(run_id: str) -> dict:
+    return {"run_id": run_id, "sessions": _load_run_kaggle_sessions(run_id)}
+
+
 @app.get("/kaggle/sessions/{user}/{slug}")
 def get_kaggle_session(user: str, slug: str, token: str | None = None) -> dict:
     from tools import kaggle_mcp
@@ -477,6 +531,102 @@ def get_kaggle_session(user: str, slug: str, token: str | None = None) -> dict:
         "status": status_resp,
         "files": output_resp.get("files") or [],
         "log_tail": log_tail,
+    }
+
+
+@app.post("/kaggle/sessions/{user}/{slug}/import")
+def import_kaggle_session(user: str, slug: str, request: ImportKaggleSessionRequest) -> dict:
+    from nodes.workload_probe_node import apply_probe_to_report, normalize_batch_probe, normalize_probe
+    from tools import kaggle_mcp
+
+    run_dir = run_manifest(request.run_id).parent
+
+    try:
+        status_resp = kaggle_mcp.session_status(user, slug, token=request.token)
+        output_resp = kaggle_mcp.session_output(user, slug, token=request.token)
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+
+    files = output_resp.get("files") or []
+    target_entry = None
+    target_name = ""
+    for candidate_name in ("batch_probe_report.json", "probe_report.json"):
+        for entry in files:
+            if not isinstance(entry, dict):
+                continue
+            entry_name = Path(str(entry.get("file_name") or entry.get("fileName") or "")).name
+            if entry_name == candidate_name and entry.get("url"):
+                target_entry = entry
+                target_name = entry_name
+                break
+        if target_entry is not None:
+            break
+
+    if target_entry is None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Session {user}/{slug} has no probe report JSON yet (status={status_resp.get('status') or 'QUEUED/RUNNING'}).",
+        )
+
+    dest_dir = run_dir / "kaggle_probe_imports" / slug
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = dest_dir / target_name
+
+    try:
+        kaggle_mcp.download(target_entry["url"], dest_path)
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+
+    raw = _read_json_file(dest_path)
+    source = f"{user}/{slug}"
+    if target_name == "batch_probe_report.json" or (isinstance(raw, dict) and isinstance(raw.get("jobs"), list)):
+        normalized_results = normalize_batch_probe(raw, backend="kaggle", source=source).get("results") or []
+    else:
+        normalized_results = [normalize_probe(raw, backend="kaggle", source=source)]
+
+    analysis_dir = _find_analysis_dir(run_dir)
+    reports_by_paper_id: dict[str, tuple[Path, dict]] = {}
+    if analysis_dir is not None:
+        for report_path in sorted(analysis_dir.glob("*.json")):
+            if not report_path.is_file() or report_path.name == "reproduction-plans.json":
+                continue
+            report_data = _read_json_file(report_path)
+            if isinstance(report_data, dict) and report_data.get("paper_id"):
+                reports_by_paper_id[str(report_data["paper_id"])] = (report_path, report_data)
+
+    updated_paths: dict[Path, dict] = {}
+    for probe in normalized_results:
+        paper_id = probe.get("paper_id")
+        if not paper_id or str(paper_id) not in reports_by_paper_id:
+            continue
+        report_path, current_report = reports_by_paper_id[str(paper_id)]
+        try:
+            updated_report = apply_probe_to_report(current_report, probe)
+        except Exception as exc:
+            _raise_pipeline_http_error(exc)
+        reports_by_paper_id[str(paper_id)] = (report_path, updated_report)
+        updated_paths[report_path] = updated_report
+
+    updated_reports: list[str] = []
+    for report_path, updated_report in updated_paths.items():
+        report_path.write_text(json.dumps(updated_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        updated_reports.append(_to_workspace_relative(report_path))
+
+    sessions = _load_run_kaggle_sessions(request.run_id)
+    changed = False
+    for session in sessions:
+        if session.get("ref") == source or (session.get("user") == user and session.get("slug") == slug):
+            session["imported"] = True
+            changed = True
+    if changed:
+        _save_run_kaggle_sessions(request.run_id, sessions)
+
+    return {
+        "run_id": request.run_id,
+        "source": source,
+        "imported_count": len(updated_reports),
+        "updated_reports": updated_reports,
+        "results": normalized_results,
     }
 
 

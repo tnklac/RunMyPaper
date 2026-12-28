@@ -58,8 +58,9 @@ class TestSelectProbeTarget(unittest.TestCase):
         self.assertIsNotNone(rosa_target["proposal"])
 
         pf2lora_report = json.loads((ANALYSIS_DIR / "04-W4416112007.json").read_text(encoding="utf-8"))
-        with self.assertRaises(ValueError):
-            select_probe_target(pf2lora_report)
+        pf2lora_target = select_probe_target(pf2lora_report)
+        self.assertIsNone(pf2lora_target["code_url"])
+        self.assertIsNotNone(pf2lora_target["proposal"])
 
 
 class TestFetchGithubRepoContext(unittest.TestCase):

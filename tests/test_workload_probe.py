@@ -638,6 +638,35 @@ class TestBatchWorkloadProbe(unittest.TestCase):
             self.assertEqual(res["source"], "cymeu4l0t/actual-batch-slug")
             self.assertEqual(res["results"][0]["status"], "fits")
 
+    def test_run_batch_probe_kaggle_wait_false_submits_without_polling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            s1 = self._write_dummy_ok_script(tmp_dir / "p1.py")
+            out_dir = tmp_dir / "kaggle_out"
+
+            with patch("tools.kaggle_mcp.save_notebook", return_value={
+                "ref": "/code/u1/batch-slug",
+                "url": "https://www.kaggle.com/code/u1/batch-slug",
+            }), patch("tools.kaggle_mcp.session_status") as m_status:
+                res = run_batch_probe(
+                    [s1],
+                    "kaggle",
+                    out_dir=out_dir,
+                    kaggle_user="u1",
+                    slug="batch-slug",
+                    wait=False,
+                )
+
+            m_status.assert_not_called()
+            self.assertEqual(res["backend"], "kaggle")
+            self.assertTrue(res["batch"])
+            self.assertEqual(res["status"], "submitted")
+            self.assertEqual(res["source"], "u1/batch-slug")
+            self.assertEqual(res["user"], "u1")
+            self.assertEqual(res["slug"], "batch-slug")
+            self.assertEqual(res["url"], "https://www.kaggle.com/code/u1/batch-slug")
+            self.assertEqual(res["results"], [])
+
     def test_run_batch_probe_edge_cases(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)

@@ -666,6 +666,7 @@ def run_batch_probe(
     token: str | None = None,
     timeout_sec: int = 3600,
     poll_sec: int = 15,
+    wait: bool = True,
 ) -> dict:
     """Run or export multiple workload probe scripts in a single batch runner."""
     if backend not in VALID_BACKENDS:
@@ -713,6 +714,17 @@ def run_batch_probe(
     title = kernel_slug.replace("-", " ").title()
     save_resp = kaggle_mcp.save_notebook(full_slug or None, title, runner_source, token=token)
     user, kernel_slug, full_slug, version_label = _resolve_saved_ref(save_resp, user, kernel_slug)
+    if not wait:
+        return {
+            "backend": "kaggle",
+            "batch": True,
+            "status": "submitted",
+            "source": full_slug,
+            "user": user,
+            "slug": kernel_slug,
+            "url": save_resp.get("url") if isinstance(save_resp, dict) else None,
+            "results": [],
+        }
 
     deadline = time.monotonic() + timeout_sec
     last_status = "QUEUED"

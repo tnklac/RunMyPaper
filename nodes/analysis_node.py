@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from nodes.paper_search_node import TARGET_HARDWARE
 from tools.llm_client import load_chat_model, resolve_model_name
+from tools.search_openalex import extract_code_urls
 
 
 class GeminiUnavailableError(RuntimeError):
@@ -245,6 +246,25 @@ def paper_blocks(document: DoclingDocument) -> list[PaperBlock]:
         ))
         blocks.append(PaperBlock(item.self_ref, section, content, text, priority))
     return blocks
+
+
+def extract_front_matter_code_urls(blocks: list[PaperBlock]) -> list[str]:
+    """Extract repository URLs from page 1 / abstract / intro blocks as fallback."""
+    urls: list[str] = []
+    seen: set[str] = set()
+    for block in blocks:
+        is_front = (
+            "| page 1 |" in block.text
+            or bool(re.search(r"front matter|abstract|intro", block.section, re.IGNORECASE))
+        )
+        if not is_front:
+            continue
+        cleaned = re.sub(r"(https?:)\s+//", r"\1//", block.content)
+        for url in extract_code_urls(cleaned):
+            if url not in seen:
+                seen.add(url)
+                urls.append(url)
+    return urls
 
 
 def paper_context(blocks: list[PaperBlock], max_chars: int = 200_000) -> tuple[str, bool]:
@@ -498,6 +518,7 @@ def analysis_node(parsed_json_path: Path, *, verify_artifacts: bool = True, mode
         }, ensure_ascii=False)),
     ])
     result = analysis.report()
+    fallback_code_urls = extract_front_matter_code_urls(blocks)
     result["reported_resources"] = extract_resources(
         model, resource_batches(blocks), result["experiments"],
     )
@@ -530,6 +551,9 @@ def analysis_node(parsed_json_path: Path, *, verify_artifacts: bool = True, mode
                            "basis": "The paper does not report runtime on this hardware configuration."}
             experiment["hardware_fit"].append(fit)
             experiment["estimated_runtime"].append(runtime)
+        if fallback_code_urls and not any(a.get("kind") == "code" for a in experiment["artifacts"]):
+            for url in fallback_code_urls:
+                experiment["artifacts"].append({"kind": "code", "location": url})
         for artifact in experiment["artifacts"]:
             if verify_artifacts:
                 artifact.update(verify_artifact_access(artifact["location"]))

@@ -429,3 +429,126 @@ class TestAPI(unittest.TestCase):
         self.assertTrue(body_direct["exists"])
         self.assertEqual(body_direct["report_path"], str(direct_report.relative_to(Path.cwd().resolve())))
         self.assertEqual(body_direct["failed_jobs"], [])
+
+    def test_run_probes_auto_saves_kaggle_session_and_lists_it(self):
+        ws_tmp = self._workspace_tempdir()
+        runs_root = ws_tmp / "runs"
+        run_dir = runs_root / "run-1"
+        analysis_dir = run_dir / "analysis"
+        analysis_dir.mkdir(parents=True)
+        (run_dir / "manifest.json").write_text("[]", encoding="utf-8")
+        r1 = analysis_dir / "W1.json"
+        r1.write_text(json.dumps(_sample_report()), encoding="utf-8")
+        rel_r1 = str(r1.relative_to(Path.cwd().resolve()))
+        rel_out = str((ws_tmp / "auto_out").relative_to(Path.cwd().resolve()))
+
+        def fake_gen(report, *, out_path, **kwargs):
+            Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(out_path).write_text("print('probe')\n", encoding="utf-8")
+            return {
+                "script_path": str(out_path),
+                "paper_id": "https://openalex.org/W1",
+                "experiment_id": "E1",
+                "code_url": "https://github.com/org/repo",
+            }
+
+        with patch.object(main, "PDF_RUNS_DIR", runs_root), \
+             patch("nodes.probe_codegen_node.generate_probe_script", side_effect=fake_gen), \
+             patch("nodes.workload_probe_node.run_batch_probe", return_value={
+                 "backend": "kaggle",
+                 "batch": True,
+                 "status": "submitted",
+                 "source": "u1/batch-slug",
+                 "user": "u1",
+                 "slug": "batch-slug",
+                 "url": "https://www.kaggle.com/code/u1/batch-slug",
+                 "results": [],
+             }) as m_batch:
+            resp = self.client.post("/probes/run-auto", json={
+                "report_paths": [rel_r1],
+                "out_dir": rel_out,
+                "run_id": "run-1",
+            })
+            self.assertEqual(resp.status_code, 200)
+            self.assertIs(m_batch.call_args.kwargs["wait"], False)
+
+            resp_list = self.client.get("/papers/runs/run-1/kaggle-sessions")
+            self.assertEqual(resp_list.status_code, 200)
+            sessions = resp_list.json()["sessions"]
+            self.assertEqual(len(sessions), 1)
+            self.assertEqual(sessions[0]["ref"], "u1/batch-slug")
+            self.assertEqual(sessions[0]["kind"], "probe_batch")
+            self.assertFalse(sessions[0]["imported"])
+
+    def test_import_kaggle_session_and_409_when_not_ready(self):
+        ws_tmp = self._workspace_tempdir()
+        runs_root = ws_tmp / "runs"
+        run_dir = runs_root / "run-2"
+        analysis_dir = run_dir / "analysis"
+        analysis_dir.mkdir(parents=True)
+        (run_dir / "manifest.json").write_text("[]", encoding="utf-8")
+        r1 = analysis_dir / "W1.json"
+        r1.write_text(json.dumps(_sample_report()), encoding="utf-8")
+        (run_dir / "kaggle_sessions.json").write_text(json.dumps([{
+            "ref": "u1/batch-slug",
+            "user": "u1",
+            "slug": "batch-slug",
+            "url": None,
+            "kind": "probe_batch",
+            "report_paths": [str(r1.relative_to(Path.cwd().resolve()))],
+            "created_at": "2026-12-28T00:00:00+00:00",
+            "imported": False,
+        }]), encoding="utf-8")
+
+        batch_payload = {
+            "jobs": [
+                {
+                    "job_id": "job_0_W1",
+                    "script": "probe_0_W1.py",
+                    "status": "ok",
+                    "raw_report": {
+                        "paper_id": "https://openalex.org/W1",
+                        "experiment_id": "E1",
+                        "target_hardware": {"device": "NVIDIA T4", "count": 2, "vram_gb_per_device": 16.0},
+                        "arms": [
+                            {
+                                "peak_vram_reserved_mb_per_gpu": 2048.0,
+                                "mean_sec_per_step": 0.5,
+                                "estimated_10_epoch_minutes": 10.0,
+                            }
+                        ],
+                    },
+                }
+            ]
+        }
+
+        def fake_download(url, dest):
+            dest = Path(dest)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(json.dumps(batch_payload), encoding="utf-8")
+            return dest
+
+        with patch.object(main, "PDF_RUNS_DIR", runs_root):
+            with patch("tools.kaggle_mcp.session_status", return_value={"status": "RUNNING"}), \
+                 patch("tools.kaggle_mcp.session_output", return_value={"files": [], "log": ""}):
+                resp_409 = self.client.post("/kaggle/sessions/u1/batch-slug/import", json={"run_id": "run-2"})
+            self.assertEqual(resp_409.status_code, 409)
+
+            with patch("tools.kaggle_mcp.session_status", return_value={"status": "COMPLETE"}), \
+                 patch("tools.kaggle_mcp.session_output", return_value={
+                     "files": [{"file_name": "batch_probe_report.json", "url": "https://signed/batch_probe_report.json"}],
+                     "log": "done",
+                 }), \
+                 patch("tools.kaggle_mcp.download", side_effect=fake_download):
+                resp_ok = self.client.post("/kaggle/sessions/u1/batch-slug/import", json={"run_id": "run-2"})
+            self.assertEqual(resp_ok.status_code, 200)
+            body = resp_ok.json()
+            self.assertEqual(body["imported_count"], 1)
+            self.assertEqual(body["updated_reports"], [str(r1.relative_to(Path.cwd().resolve()))])
+            self.assertEqual(len(body["results"]), 1)
+
+        updated = json.loads(r1.read_text(encoding="utf-8"))
+        self.assertIn("Measured pilot", updated["experiments"][0]["hardware_fit"][0]["bottleneck"])
+        sessions_after = json.loads((run_dir / "kaggle_sessions.json").read_text(encoding="utf-8"))
+        self.assertTrue(sessions_after[0]["imported"])
+        self.assertTrue((run_dir / "kaggle_probe_imports" / "batch-slug" / "batch_probe_report.json").is_file())

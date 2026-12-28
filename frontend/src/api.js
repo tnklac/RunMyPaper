@@ -69,6 +69,12 @@ export const api = {
     return request(`/kaggle/sessions/${encodeURIComponent(user)}/${encodeURIComponent(slug)}${suffix}`);
   },
 
+  getRunKaggleSessions: (runId) =>
+    request(`/papers/runs/${encodeURIComponent(runId)}/kaggle-sessions`),
+
+  importKaggleSession: (user, slug, payload) =>
+    jsonPost(`/kaggle/sessions/${encodeURIComponent(user)}/${encodeURIComponent(slug)}/import`, payload),
+
   listExperiments: (reportPath) =>
     request(`/experiments/list?report_path=${encodeURIComponent(reportPath)}`),
 
