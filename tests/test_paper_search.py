@@ -353,6 +353,17 @@ class TestPaperSearchEdgeCases(unittest.TestCase):
 
         self.assertIn("primary_location.source.id:S4306419644", captured_filters[0])
 
+    def test_semantic_results_skips_parent_works_filter(self):
+        with patch("tools.search_openalex.get_results") as mock_get:
+            res = semantic_results(
+                "peft in NLP",
+                limit=5,
+                select="id,display_name",
+                filters=["publication_year:2022-2026", "parent_works.id:W123|W456"],
+            )
+        self.assertEqual(res, [])
+        mock_get.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

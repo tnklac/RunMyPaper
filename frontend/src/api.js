@@ -1,0 +1,81 @@
+export const API_BASE = (import.meta.env.VITE_API_BASE || '/api').replace(/\/+$/, '');
+
+async function request(path, options = {}) {
+  const url = `${API_BASE}${path}`;
+  const response = await fetch(url, options);
+  const contentType = response.headers.get('content-type') || '';
+  const isJson = contentType.includes('application/json');
+  const body = isJson ? await response.json().catch(() => null) : await response.text().catch(() => '');
+
+  if (!response.ok) {
+    const detail =
+      (body && typeof body === 'object' && (body.detail || body.message || body.error)) ||
+      (typeof body === 'string' && body.trim()) ||
+      `Request failed (${response.status})`;
+    throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+  }
+
+  return body;
+}
+
+function jsonPost(path, payload) {
+  return request(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export const api = {
+  getTopics: () => request('/papers/topics'),
+
+  searchPapers: (payload) => jsonPost('/papers/search', payload),
+
+  createRun: (payload) => jsonPost('/papers/runs', payload),
+
+  listRuns: () => request('/papers/runs'),
+
+  getRun: (runId) => request(`/papers/runs/${encodeURIComponent(runId)}`),
+
+  uploadRunPdf: (runId, paperId, file) =>
+    request(`/papers/runs/${encodeURIComponent(runId)}/${encodeURIComponent(paperId)}/pdf`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/pdf' },
+      body: file,
+    }),
+
+  analyzeRun: (runId, payload) => jsonPost(`/papers/runs/${encodeURIComponent(runId)}/analyze`, payload),
+
+  getRunPlan: (runId) => request(`/papers/runs/${encodeURIComponent(runId)}/plan`),
+
+  getReport: (reportPath) => request(`/reports?path=${encodeURIComponent(reportPath)}`),
+
+  generateProbe: (payload) => jsonPost('/probes/generate', payload),
+
+  runProbeBatch: (payload) => jsonPost('/probes/batch', payload),
+
+  runAutoProbe: (payload) => jsonPost('/probes/run-auto', payload),
+
+  importProbe: (payload) => jsonPost('/probes/import', payload),
+
+  listRecentKaggleSessions: (token, limit = 10) => {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (token && token.trim()) params.set('token', token.trim());
+    return request(`/kaggle/sessions/recent?${params.toString()}`);
+  },
+
+  getKaggleSession: (user, slug, token) => {
+    const suffix = token && token.trim() ? `?token=${encodeURIComponent(token.trim())}` : '';
+    return request(`/kaggle/sessions/${encodeURIComponent(user)}/${encodeURIComponent(slug)}${suffix}`);
+  },
+
+  listExperiments: (reportPath) =>
+    request(`/experiments/list?report_path=${encodeURIComponent(reportPath)}`),
+
+  buildExperiments: (payload) => jsonPost('/experiments/build', payload),
+
+  getExperimentBundleStatus: (bundleDir) =>
+    request(`/experiments/bundle-status?bundle_dir=${encodeURIComponent(bundleDir)}`),
+
+  repairExperiments: (payload) => jsonPost('/experiments/repair', payload),
+};

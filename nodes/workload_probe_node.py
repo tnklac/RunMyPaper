@@ -249,9 +249,9 @@ def _resolve_kaggle_slug(script_path: Path, kaggle_user: str | None, slug: str |
     if slug and "/" in slug:
         user, kernel_slug = slug.split("/", 1)
         return user, kernel_slug, slug
-    if not kaggle_user:
-        raise ValueError("kaggle_user is required for the kaggle backend (or pass slug as 'user/kernel-slug').")
     kernel_slug = slug or script_path.stem.replace("_", "-")
+    if not kaggle_user:
+        return "", kernel_slug, ""
     return kaggle_user, kernel_slug, f"{kaggle_user}/{kernel_slug}"
 
 
@@ -276,6 +276,8 @@ def _resolve_saved_ref(
             raw_label = save_resp.get("versionLabel")
         if isinstance(raw_label, str) and raw_label.strip():
             version_label = raw_label.strip()
+    if not user:
+        raise ValueError("Could not resolve Kaggle username from save_notebook response.")
     return user, kernel_slug, f"{user}/{kernel_slug}", version_label
 
 
@@ -293,7 +295,7 @@ def _run_kaggle(
     title = kernel_slug.replace("-", " ").title()
     script_text = script_path.read_text(encoding="utf-8")
 
-    save_resp = kaggle_mcp.save_notebook(full_slug, title, script_text, token=token)
+    save_resp = kaggle_mcp.save_notebook(full_slug or None, title, script_text, token=token)
     user, kernel_slug, full_slug, version_label = _resolve_saved_ref(save_resp, user, kernel_slug)
 
     deadline = time.monotonic() + timeout_sec
@@ -709,7 +711,7 @@ def run_batch_probe(
 
     user, kernel_slug, full_slug = _resolve_kaggle_slug(runner_path, kaggle_user, slug)
     title = kernel_slug.replace("-", " ").title()
-    save_resp = kaggle_mcp.save_notebook(full_slug, title, runner_source, token=token)
+    save_resp = kaggle_mcp.save_notebook(full_slug or None, title, runner_source, token=token)
     user, kernel_slug, full_slug, version_label = _resolve_saved_ref(save_resp, user, kernel_slug)
 
     deadline = time.monotonic() + timeout_sec

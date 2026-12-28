@@ -555,6 +555,67 @@ class TestRepairExperiments(unittest.TestCase):
             self.assertIn('"exp-2"', runner_all_src)
             self.assertIn('"exp-3"', runner_all_src)
 
+    def test_repair_experiment_bundle_target_experiment_ids(self):
+        report = _sample_report(with_code=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle_dir = Path(tmp) / "bundle"
+
+            def fake_gen(rep, exp_id, *, out_path, **kwargs):
+                Path(out_path).write_text(f"print('{exp_id}_orig')\n", encoding="utf-8")
+                return {"script_path": str(out_path), "gpu_requirement": 1, "assumptions": [], "upstream_risks": []}
+
+            build_paper_experiment_bundle(
+                report,
+                experiment_ids=["exp-1", "exp-2", "exp-3"],
+                out_dir=bundle_dir,
+                generate_fn=fake_gen,
+            )
+
+            fail_report_path = Path(tmp) / "fail_report.json"
+            fail_report_path.write_text(json.dumps({
+                "jobs": [
+                    {"experiment_id": "exp-1", "status": "ok"},
+                    {"experiment_id": "exp-2", "status": "error", "error": "err2"},
+                    {"experiment_id": "exp-3", "status": "oom", "error": "err3"},
+                ]
+            }), encoding="utf-8")
+
+            repaired_calls = []
+
+            def fake_repair(script_path, error_log, **kwargs):
+                repaired_calls.append(Path(script_path).name)
+                Path(script_path).write_text("print('repaired_target')\n", encoding="utf-8")
+                return {"script_path": str(script_path), "gpu_requirement": 1, "assumptions": [], "upstream_risks": []}
+
+            # Targeting only exp-2 leaves exp-3 untouched and skips ok exp-1
+            res = repair_experiment_bundle(
+                bundle_dir,
+                fail_report_path,
+                repair_fn=fake_repair,
+                only_failed=True,
+                target_experiment_ids=["exp-2"],
+            )
+            self.assertEqual(res["repaired_experiment_ids"], ["exp-2"])
+            self.assertEqual(res["skipped_ok_experiment_ids"], ["exp-1"])
+            self.assertEqual(res["rebuilt_job_count"], 1)
+            self.assertEqual(repaired_calls, ["2_exp-2.py"])
+            self.assertEqual((bundle_dir / "scripts" / "3_exp-3.py").read_text(encoding="utf-8"), "print('exp-3_orig')\n")
+            runner_src = (bundle_dir / "run_experiments.py").read_text(encoding="utf-8")
+            self.assertIn('"exp-2"', runner_src)
+            self.assertNotIn('"exp-3"', runner_src)
+
+            # Targeting an ok job repairs nothing
+            spy_repair = MagicMock()
+            res_ok_only = repair_experiment_bundle(
+                bundle_dir,
+                fail_report_path,
+                repair_fn=spy_repair,
+                target_experiment_ids=["exp-1"],
+            )
+            spy_repair.assert_not_called()
+            self.assertEqual(res_ok_only["repaired_experiment_ids"], [])
+            self.assertEqual(res_ok_only["rebuilt_job_count"], 0)
+
     def test_cli_repair_experiments_from_report(self):
         report = _sample_report(with_code=False)
         with tempfile.TemporaryDirectory() as tmp:

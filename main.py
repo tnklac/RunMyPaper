@@ -3,18 +3,154 @@
 import argparse
 import json
 from pathlib import Path
+from typing import Literal
 from urllib.error import URLError
 from urllib.parse import urlsplit
 
 from fastapi import Body, FastAPI, HTTPException
-from pydantic import ValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, ValidationError
 
 from nodes.paper_search_node import TOPIC_QUERIES, PaperSearchInput, Venue, paper_search_node
 from tools.search_openalex import SearchArgumentError, VenueLookupError, openalex_error_message
 
 
 app = FastAPI(title="Paper Search")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 PDF_RUNS_DIR = Path("parsed_papers")
+
+
+def _resolve_workspace_path(raw: str) -> Path:
+    """Resolve a path against the workspace root and reject traversal outside it."""
+    if not raw or not raw.strip():
+        raise HTTPException(status_code=400, detail="Path must not be empty.")
+    root = Path.cwd().resolve()
+    candidate = Path(raw)
+    resolved = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
+    if not resolved.is_relative_to(root):
+        raise HTTPException(status_code=400, detail="Path escapes workspace root.")
+    return resolved
+
+
+def _to_workspace_relative(path: Path) -> str:
+    root = Path.cwd().resolve()
+    resolved = path.resolve()
+    if resolved.is_relative_to(root):
+        return str(resolved.relative_to(root))
+    return str(path)
+
+
+def _find_analysis_dir(run_dir: Path) -> Path | None:
+    for name in ("analysis", "analysis-helium"):
+        candidate = run_dir / name
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def _read_json_file(path: Path) -> dict | list:
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail=f"File not found: {path}")
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid JSON in {path.name}: {exc}") from exc
+
+
+def _raise_pipeline_http_error(exc: Exception) -> None:
+    from nodes.analysis_node import GeminiUnavailableError
+    from tools.kaggle_mcp import KaggleMCPError
+
+    if isinstance(exc, HTTPException):
+        raise exc
+    if isinstance(exc, (FileNotFoundError, LookupError)):
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if isinstance(exc, (ValueError, json.JSONDecodeError)):
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if isinstance(exc, KaggleMCPError):
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    if isinstance(exc, GeminiUnavailableError):
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    exc_name = type(exc).__name__
+    msg = str(exc)
+    if "RateLimit" in exc_name or "RESOURCE_EXHAUSTED" in msg or "429" in msg:
+        raise HTTPException(status_code=429, detail=f"LLM rate limit / quota exceeded: {msg[:300]}") from exc
+    raise exc
+
+
+class CreatePaperRunRequest(BaseModel):
+    papers: list[dict]
+    run_label: str = "web-run"
+
+
+class AnalyzeRunRequest(BaseModel):
+    resume: bool = True
+    model: str | None = None
+
+
+class GenerateProbeRequest(BaseModel):
+    report_path: str
+    out_dir: str = "probe_output"
+    experiment_id: str | None = None
+    epochs: int = 1
+    max_steps: int = 20
+    model: str | None = None
+
+
+class BatchProbeRequest(BaseModel):
+    script_paths: list[str]
+    backend: Literal["export_only", "local", "kaggle"] = "export_only"
+    out_dir: str = "probe_output/batch"
+    parallel_single_gpu: bool = True
+    kaggle_user: str | None = None
+    kaggle_slug: str | None = None
+    kaggle_token: str | None = None
+
+
+class AutoProbeRequest(BaseModel):
+    report_paths: list[str]
+    epochs: int = 1
+    max_steps: int = 50
+    backend: Literal["kaggle", "export_only", "local"] = "kaggle"
+    parallel_single_gpu: bool = True
+    model: str | None = None
+    kaggle_token: str | None = None
+    out_dir: str = "experiments/probes/auto_batch"
+
+
+class ImportProbeRequest(BaseModel):
+    probe_path: str
+    report_path: str
+
+
+class BuildExperimentsRequest(BaseModel):
+    report_path: str
+    experiment_ids: list[str] | None = None
+    out_dir: str = "experiments_bundle"
+    optimize_order: bool = False
+    max_parallel_gpus: int = 2
+    model: str | None = None
+    backend: Literal["export_only", "local", "kaggle"] = "export_only"
+    kaggle_user: str | None = None
+    kaggle_slug: str | None = None
+    kaggle_token: str | None = None
+
+
+class RepairExperimentsRequest(BaseModel):
+    bundle_dir: str
+    report_path: str
+    only_failed: bool = True
+    experiment_ids: list[str] | None = None
+    model: str | None = None
+    backend: Literal["export_only", "local", "kaggle"] = "export_only"
+    kaggle_user: str | None = None
+    kaggle_slug: str | None = None
+    kaggle_token: str | None = None
 
 
 @app.get("/papers/topics")
@@ -68,6 +204,401 @@ def upload_pdf(run_id: str, paper_id: str, pdf: bytes = Body(media_type="applica
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/papers/runs")
+def list_paper_runs() -> dict:
+    root = PDF_RUNS_DIR.resolve()
+    if not root.is_dir():
+        return {"runs": []}
+
+    run_items: list[tuple[float, dict]] = []
+    for run_dir in root.iterdir():
+        if not run_dir.is_dir():
+            continue
+        manifest = run_dir / "manifest.json"
+        if manifest.is_symlink() or not manifest.is_file():
+            continue
+        entries = json.loads(manifest.read_text(encoding="utf-8"))
+        analysis_dir = _find_analysis_dir(run_dir)
+        analysis_files: list[str] = []
+        if analysis_dir is not None:
+            analysis_files = [
+                _to_workspace_relative(path)
+                for path in sorted(analysis_dir.glob("*.json"))
+                if path.is_file() and path.name != "reproduction-plans.json"
+            ]
+        run_items.append((
+            manifest.stat().st_mtime,
+            {
+                "run_id": run_dir.name,
+                "paper_count": len(entries),
+                "parsed_count": sum(1 for entry in entries if entry.get("status") == "parsed"),
+                "analysis_dir": _to_workspace_relative(analysis_dir) if analysis_dir is not None else None,
+                "analysis_count": len(analysis_files),
+                "analysis_files": analysis_files,
+            },
+        ))
+
+    run_items.sort(key=lambda item: item[0], reverse=True)
+    return {"runs": [item for _, item in run_items]}
+
+
+@app.post("/papers/runs")
+def create_paper_run(request: CreatePaperRunRequest) -> dict:
+    from nodes.pdf_parse_node import parse_paper_pdfs
+
+    try:
+        manifest_path = parse_paper_pdfs(request.papers, PDF_RUNS_DIR, run_label=request.run_label)
+        papers = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+    return {
+        "run_id": manifest_path.parent.name,
+        "manifest": _to_workspace_relative(manifest_path),
+        "papers": papers,
+    }
+
+
+@app.post("/papers/runs/{run_id}/analyze")
+def analyze_paper_run(run_id: str, request: AnalyzeRunRequest = Body(default_factory=AnalyzeRunRequest)) -> dict:
+    from nodes.analysis_node import analyze_manifest
+
+    manifest = run_manifest(run_id)
+    try:
+        outputs = analyze_manifest(manifest, resume=request.resume, model_name=request.model)
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+    return {
+        "run_id": run_id,
+        "analyses": [_to_workspace_relative(path) for path in outputs],
+    }
+
+
+@app.get("/papers/runs/{run_id}/plan")
+def plan_paper_run(run_id: str) -> dict:
+    from nodes.reproduction_plan_node import reproduction_plan, rerank_plans
+
+    manifest = run_manifest(run_id)
+    analysis_dir = _find_analysis_dir(manifest.parent)
+    if analysis_dir is None:
+        raise HTTPException(status_code=404, detail="No analysis directory found for this run.")
+
+    plans: list[dict] = []
+    report_paths: dict[str, str] = {}
+    for path in sorted(analysis_dir.glob("*.json")):
+        if not path.is_file() or path.name == "reproduction-plans.json":
+            continue
+        try:
+            report = json.loads(path.read_text(encoding="utf-8"))
+            plan = reproduction_plan(report)
+        except (ValueError, json.JSONDecodeError):
+            continue
+        plans.append(plan)
+        paper_id = plan.get("paper_id") or report.get("paper_id") or path.stem
+        report_paths[paper_id] = _to_workspace_relative(path)
+
+    return {
+        "run_id": run_id,
+        "report_paths": report_paths,
+        "ranked_papers": rerank_plans(plans),
+        "plans": plans,
+    }
+
+
+@app.get("/reports")
+def get_report(path: str) -> dict | list:
+    resolved = _resolve_workspace_path(path)
+    return _read_json_file(resolved)
+
+
+@app.post("/probes/generate")
+def generate_probe(request: GenerateProbeRequest) -> dict:
+    from nodes.probe_codegen_node import generate_probe_script
+
+    report_file = _resolve_workspace_path(request.report_path)
+    report = _read_json_file(report_file)
+    out_path = _resolve_workspace_path(request.out_dir)
+    if out_path.suffix != ".py":
+        out_path = out_path / f"probe_{report_file.stem}.py"
+
+    try:
+        result = generate_probe_script(
+            report,
+            out_path=out_path,
+            experiment_id=request.experiment_id,
+            epochs=request.epochs,
+            max_steps=request.max_steps,
+            model_name=request.model,
+        )
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+    result["script_path"] = _to_workspace_relative(Path(result["script_path"]))
+    return result
+
+
+@app.post("/probes/batch")
+def run_probes_batch(request: BatchProbeRequest) -> dict:
+    from nodes.workload_probe_node import run_batch_probe
+
+    script_paths = [_resolve_workspace_path(raw) for raw in request.script_paths]
+    out_dir = _resolve_workspace_path(request.out_dir)
+    try:
+        return run_batch_probe(
+            script_paths,
+            request.backend,
+            out_dir=out_dir,
+            parallel_single_gpu=request.parallel_single_gpu,
+            kaggle_user=request.kaggle_user,
+            slug=request.kaggle_slug,
+            token=request.kaggle_token,
+        )
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+
+
+@app.post("/probes/run-auto")
+def run_probes_auto(request: AutoProbeRequest) -> dict:
+    from nodes.probe_codegen_node import generate_probe_script
+    from nodes.workload_probe_node import run_batch_probe
+
+    out_path = _resolve_workspace_path(request.out_dir)
+    generated: list[dict] = []
+    generated_scripts: list[Path] = []
+    skipped: list[dict] = []
+
+    for idx, raw_path in enumerate(request.report_paths):
+        report_file = _resolve_workspace_path(raw_path)
+        report = _read_json_file(report_file)
+        script_out = out_path / "scripts" / f"probe_{idx}_{report_file.stem}.py"
+        try:
+            result = generate_probe_script(
+                report,
+                out_path=script_out,
+                epochs=request.epochs,
+                max_steps=request.max_steps,
+                model_name=request.model,
+            )
+        except ValueError as exc:
+            skipped.append({"report_path": raw_path, "reason": str(exc)})
+            continue
+        except Exception as exc:
+            _raise_pipeline_http_error(exc)
+
+        generated_scripts.append(Path(result["script_path"]))
+        result["script_path"] = _to_workspace_relative(Path(result["script_path"]))
+        generated.append(result)
+
+    if not generated_scripts:
+        raise HTTPException(
+            status_code=422,
+            detail="No probe scripts were generated from the provided reports.",
+        )
+
+    try:
+        batch_result = run_batch_probe(
+            generated_scripts,
+            request.backend,
+            out_dir=out_path,
+            parallel_single_gpu=request.parallel_single_gpu,
+            token=request.kaggle_token,
+        )
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+
+    return {
+        "generated": generated,
+        "skipped": skipped,
+        "batch": batch_result,
+    }
+
+
+@app.post("/probes/import")
+def import_probe(request: ImportProbeRequest) -> dict:
+    from nodes.workload_probe_node import apply_probe_to_report
+
+    probe_file = _resolve_workspace_path(request.probe_path)
+    report_file = _resolve_workspace_path(request.report_path)
+    probe = _read_json_file(probe_file)
+    report = _read_json_file(report_file)
+
+    try:
+        updated = apply_probe_to_report(report, probe)
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+
+    report_file.write_text(json.dumps(updated, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return {
+        "updated_report": _to_workspace_relative(report_file),
+        "probe_status": probe.get("status"),
+    }
+
+
+@app.get("/kaggle/sessions/recent")
+def list_recent_kaggle_sessions(limit: int = 10, token: str | None = None) -> dict:
+    from tools import kaggle_mcp
+
+    try:
+        kernels = kaggle_mcp.list_my_notebooks(limit=max(1, min(limit, 25)), token=token)
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+
+    sessions = []
+    for item in kernels:
+        ref = str(item.get("ref") or "").strip().strip("/")
+        if "/" not in ref:
+            continue
+        user, slug = ref.split("/", 1)
+        sessions.append({
+            "ref": ref,
+            "user": user,
+            "slug": slug,
+            "title": item.get("title") or slug,
+            "last_run_time": item.get("last_run_time") or item.get("lastRunTime"),
+        })
+    return {"sessions": sessions}
+
+
+@app.get("/kaggle/sessions/{user}/{slug}")
+def get_kaggle_session(user: str, slug: str, token: str | None = None) -> dict:
+    from tools import kaggle_mcp
+
+    try:
+        status_resp = kaggle_mcp.session_status(user, slug, token=token)
+        output_resp = kaggle_mcp.session_output(user, slug, token=token)
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+
+    log_text = output_resp.get("log") or ""
+    log_tail = "\n".join(log_text.splitlines()[-40:])
+    return {
+        "user": user,
+        "slug": slug,
+        "status": status_resp,
+        "files": output_resp.get("files") or [],
+        "log_tail": log_tail,
+    }
+
+
+@app.get("/experiments/list")
+def list_experiments_endpoint(report_path: str) -> dict:
+    from nodes.experiment_runner_node import list_paper_experiments
+
+    report_file = _resolve_workspace_path(report_path)
+    report = _read_json_file(report_file)
+    try:
+        experiments = list_paper_experiments(report)
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+    return {
+        "report_path": _to_workspace_relative(report_file),
+        "paper_id": report.get("paper_id"),
+        "title": report.get("title"),
+        "experiments": experiments,
+    }
+
+
+@app.post("/experiments/build")
+def build_experiments_endpoint(request: BuildExperimentsRequest) -> dict:
+    from nodes.experiment_runner_node import build_paper_experiment_bundle, run_experiment_bundle
+
+    report_file = _resolve_workspace_path(request.report_path)
+    report = _read_json_file(report_file)
+    out_dir = _resolve_workspace_path(request.out_dir)
+
+    try:
+        manifest = build_paper_experiment_bundle(
+            report,
+            experiment_ids=request.experiment_ids,
+            out_dir=out_dir,
+            max_parallel_gpus=request.max_parallel_gpus,
+            optimize_order=request.optimize_order,
+            model_name=request.model,
+        )
+        payload: dict = {"manifest": manifest}
+        if request.backend != "export_only":
+            payload["run"] = run_experiment_bundle(
+                manifest["runner_script"],
+                request.backend,
+                out_dir=out_dir,
+                kaggle_user=request.kaggle_user,
+                slug=request.kaggle_slug,
+                token=request.kaggle_token,
+            )
+        return payload
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+
+
+@app.get("/experiments/bundle-status")
+def get_experiment_bundle_status(bundle_dir: str) -> dict:
+    bundle_path = _resolve_workspace_path(bundle_dir)
+    report_file: Path | None = None
+    direct = bundle_path / "experiments_report.json"
+    if direct.is_file():
+        report_file = direct
+    elif bundle_path.is_dir():
+        candidates = [
+            p for p in bundle_path.glob("kaggle_output*/experiments_report.json")
+            if p.is_file()
+        ]
+        if candidates:
+            report_file = max(candidates, key=lambda p: p.stat().st_mtime)
+
+    if report_file is None:
+        return {
+            "bundle_dir": _to_workspace_relative(bundle_path),
+            "report_path": None,
+            "exists": False,
+            "jobs": [],
+            "failed_jobs": [],
+        }
+
+    report = _read_json_file(report_file)
+    jobs = report.get("jobs") or [] if isinstance(report, dict) else []
+    failed_jobs = [j for j in jobs if isinstance(j, dict) and j.get("status") != "ok"]
+    return {
+        "bundle_dir": _to_workspace_relative(bundle_path),
+        "report_path": _to_workspace_relative(report_file),
+        "exists": True,
+        "total_elapsed_sec": report.get("total_elapsed_sec") if isinstance(report, dict) else None,
+        "jobs": jobs,
+        "failed_jobs": failed_jobs,
+    }
+
+
+@app.post("/experiments/repair")
+def repair_experiments_endpoint(request: RepairExperimentsRequest) -> dict:
+    from nodes.experiment_runner_node import repair_experiment_bundle, run_experiment_bundle
+
+    bundle_dir = _resolve_workspace_path(request.bundle_dir)
+    if not bundle_dir.is_dir():
+        raise HTTPException(status_code=404, detail=f"Bundle directory not found: {bundle_dir}")
+    report_file = _resolve_workspace_path(request.report_path)
+    if not report_file.is_file():
+        raise HTTPException(status_code=404, detail=f"Report file not found: {report_file}")
+
+    try:
+        repair = repair_experiment_bundle(
+            bundle_dir,
+            report_file,
+            only_failed=request.only_failed,
+            target_experiment_ids=request.experiment_ids,
+            model_name=request.model,
+        )
+        payload: dict = {"repair": repair}
+        if request.backend != "export_only" and repair.get("repaired_experiment_ids"):
+            payload["run"] = run_experiment_bundle(
+                repair["runner_script"],
+                request.backend,
+                out_dir=bundle_dir,
+                kaggle_user=request.kaggle_user,
+                slug=request.kaggle_slug,
+                token=request.kaggle_token,
+            )
+        return payload
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
 
 
 def main():

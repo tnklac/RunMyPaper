@@ -95,7 +95,7 @@ def call_tool(name: str, request: dict, token: str | None = None, *, timeout: in
 
 
 def save_notebook(
-    slug: str,
+    slug: str | None,
     title: str,
     text: str,
     *,
@@ -111,7 +111,6 @@ def save_notebook(
 ) -> dict:
     """Save and optionally execute a Kaggle notebook/script."""
     request: dict = {
-        "slugNullable": slug,
         "newTitleNullable": title,
         "textNullable": text,
         "languageNullable": language,
@@ -122,6 +121,8 @@ def save_notebook(
         "machineShapeNullable": machine_shape,
         "kernelExecutionTypeNullable": execution_type,
     }
+    if slug:
+        request["slugNullable"] = slug
     if session_timeout_seconds is not None:
         request["sessionTimeoutSecondsNullable"] = session_timeout_seconds
     return call_tool("save_notebook", request, token=token)
@@ -166,6 +167,17 @@ def session_output(
 def cancel_session(session_id: int, *, token: str | None = None) -> dict:
     """Cancel a running Kaggle kernel session."""
     return call_tool("cancel_notebook_session", {"kernelSessionId": session_id}, token=token)
+
+
+def list_my_notebooks(limit: int = 10, *, token: str | None = None) -> list[dict]:
+    """List recent notebooks belonging to the account of the configured API token."""
+    resp = call_tool(
+        "search_notebooks",
+        {"group": "profile", "pageSize": limit, "sortBy": "dateRun"},
+        token=token,
+    )
+    kernels = resp.get("kernels")
+    return kernels if isinstance(kernels, list) else []
 
 
 def download(url: str, dest: Path | str, *, timeout: int = 120) -> Path:

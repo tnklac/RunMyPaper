@@ -603,6 +603,7 @@ def repair_experiment_bundle(
     *,
     repair_fn=None,
     only_failed: bool = True,
+    target_experiment_ids: list[str] | None = None,
     model_name: str | None = None,
     timeout: float = DEFAULT_GEMINI_TIMEOUT,
 ) -> dict:
@@ -615,6 +616,9 @@ def repair_experiment_bundle(
     report_jobs = report.get("jobs") or []
     ok_ids = [j["experiment_id"] for j in report_jobs if j.get("status") == "ok" and j.get("experiment_id")]
     failed_jobs = [j for j in report_jobs if j.get("status") != "ok"]
+    if target_experiment_ids:
+        target_set = set(target_experiment_ids)
+        failed_jobs = [j for j in failed_jobs if j.get("experiment_id") in target_set]
 
     if not failed_jobs:
         return {
@@ -768,7 +772,7 @@ def run_experiment_bundle(
     user, kernel_slug, full_slug = _resolve_kaggle_slug(runner_path, kaggle_user, slug)
     title = kernel_slug.replace("-", " ").title()
     runner_source = runner_path.read_text(encoding="utf-8")
-    save_resp = kaggle_mcp.save_notebook(full_slug, title, runner_source, token=token)
+    save_resp = kaggle_mcp.save_notebook(full_slug or None, title, runner_source, token=token)
     user, kernel_slug, full_slug, version_label = _resolve_saved_ref(save_resp, user, kernel_slug)
 
     deadline = time.monotonic() + timeout_sec

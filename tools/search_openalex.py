@@ -167,6 +167,8 @@ def semantic_results(
     *,
     require_code_links: bool = False,
 ):
+    if any(flt.startswith("parent_works.id:") for flt in filters):
+        return []
     params = {
         "search.semantic": semantic_query[:2000],
         "select": select,
