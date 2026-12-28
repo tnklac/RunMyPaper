@@ -68,7 +68,7 @@ export default function RunsPanel({
       if (resolvedModel) payload.model = resolvedModel;
       const res = await api.analyzeRun(activeRunId, payload);
       setAnalysisResult(res);
-      setStatusMsg(`Analysis completed for run ${activeRunId}.`);
+      setStatusMsg(`Analysis done for ${activeRunId}.`);
       if (onRefreshRuns) await onRefreshRuns();
       if (onAnalysisComplete) onAnalysisComplete();
     } catch (err) {
@@ -92,7 +92,7 @@ export default function RunsPanel({
               Parse &amp; Analyze: <span className="mono">{activeRunId}</span>
             </h2>
             <p className="muted">
-              Review PDF parse status (upload missing PDFs if needed), then run LLM analysis across parsed papers.
+              Check parsed PDFs and extract experiments with AI.
             </p>
           </div>
           <button
@@ -101,7 +101,7 @@ export default function RunsPanel({
             onClick={() => loadRunDetails(activeRunId)}
             disabled={loadingRun}
           >
-            {loadingRun ? 'Loading...' : 'Reload'}
+            {loadingRun ? 'Loading...' : 'Refresh'}
           </button>
         </div>
 
@@ -114,7 +114,7 @@ export default function RunsPanel({
               <tr>
                 <th>#</th>
                 <th>Paper</th>
-                <th>Parse Status</th>
+                <th>Status</th>
                 <th>Pages / Tables</th>
                 <th>PDF</th>
               </tr>
@@ -188,7 +188,7 @@ export default function RunsPanel({
                 checked={resume}
                 onChange={(e) => setResume(e.target.checked)}
               />
-              <span>Resume existing</span>
+              <span>Skip already analyzed</span>
             </label>
             <div>
               <button
@@ -198,7 +198,7 @@ export default function RunsPanel({
                 disabled={analyzing}
                 onClick={handleAnalyze}
               >
-                {analyzing ? 'Analyzing Papers...' : 'Analyze Papers'}
+                {analyzing ? 'Analyzing...' : 'Analyze Papers'}
               </button>
             </div>
           </div>

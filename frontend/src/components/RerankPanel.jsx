@@ -78,7 +78,7 @@ export default function RerankPanel({
               Ranked Papers: <span className="mono">{activeRunId}</span>
             </h2>
             <p className="muted">
-              Leaderboard ranked by hardware fit (2&times; NVIDIA T4 16GB), verified code availability, and proposals.
+              Papers ranked by GPU fit, code access, and runnable setups.
             </p>
           </div>
           <button
@@ -94,7 +94,7 @@ export default function RerankPanel({
         {error && <div className="alert alert-error">{error}</div>}
 
         {rankedPapers.length === 0 && !loading ? (
-          <p className="muted">No ranked papers available yet. Run analysis in Step 2 first.</p>
+          <p className="muted">No ranked papers yet. Run Step 2 first.</p>
         ) : (
           <div className="table-wrap">
             <table className="data-table">
@@ -102,10 +102,10 @@ export default function RerankPanel({
                 <tr>
                   <th>Rank</th>
                   <th>Paper</th>
-                  <th>Hardware Fit</th>
-                  <th>Verified Code</th>
-                  <th>Proposals</th>
-                  <th>Suggested Experiment</th>
+                  <th>GPU Fit</th>
+                  <th>Code</th>
+                  <th>Setups</th>
+                  <th>Top Experiment</th>
                   <th>Actions</th>
                 </tr>
               </thead>
@@ -161,7 +161,7 @@ export default function RerankPanel({
                                 className="btn btn-primary btn-sm"
                                 onClick={() => onSelectForExperiments && onSelectForExperiments(reportPath)}
                               >
-                                Select for Experiments &rarr;
+                                Run Experiments &rarr;
                               </button>
                             )}
                           </div>
@@ -174,7 +174,7 @@ export default function RerankPanel({
                             <div className="expand-panel">
                               <div className="mono muted-sm mb-sm">Report: {reportPath || 'N/A'}</div>
                               {loadingReportId === pid ? (
-                                <p className="muted">Loading full report...</p>
+                                <p className="muted">Loading report...</p>
                               ) : (
                                 <div className="detail-grid">
                                   <div>
@@ -213,9 +213,9 @@ export default function RerankPanel({
                                   </div>
 
                                   <div>
-                                    <h4>Candidate Experiments</h4>
+                                    <h4>Experiments</h4>
                                     {(fullReport?.experiments || []).length === 0 ? (
-                                      <p className="muted">No experiments in report.</p>
+                                      <p className="muted">No experiments found.</p>
                                     ) : (
                                       <ul className="detail-list">
                                         {(fullReport?.experiments || []).map((exp, ei) => (

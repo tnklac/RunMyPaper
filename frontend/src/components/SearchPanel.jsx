@@ -84,7 +84,7 @@ function extractPdfUrl(paper) {
   return null;
 }
 
-export default function SearchPanel({ onRunCreated }) {
+export default function SearchPanel({ activeRunId = '', onRunCreated }) {
   const [topicsMap, setTopicsMap] = useState({});
   const [field, setField] = useState('');
   const [topic, setTopic] = useState('');
@@ -102,6 +102,33 @@ export default function SearchPanel({ onRunCreated }) {
   const [parsing, setParsing] = useState(false);
   const [error, setError] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    if (!activeRunId) {
+      setPapers([]);
+      setSelectedIds(new Set());
+      setStatusMsg('');
+      return () => {
+        active = false;
+      };
+    }
+    api
+      .getRun(activeRunId)
+      .then((data) => {
+        if (!active) return;
+        const list = Array.isArray(data?.papers) ? data.papers : [];
+        setPapers(list);
+        setSelectedIds(new Set(list.map((p) => p.id)));
+        setStatusMsg(`Loaded ${list.length} paper${list.length === 1 ? '' : 's'} from session "${activeRunId}".`);
+      })
+      .catch(() => {
+        // ignore if run details cannot be fetched
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeRunId]);
 
   useEffect(() => {
     let active = true;
@@ -204,7 +231,7 @@ export default function SearchPanel({ onRunCreated }) {
           .replace(/^-|-$/g, '')
           .slice(0, 32);
       const res = await api.createRun({ papers: selectedPapers, run_label: label });
-      setStatusMsg(`Created run ${res.run_id} with ${selectedPapers.length} papers.`);
+      setStatusMsg(`Created session ${res.run_id} with ${selectedPapers.length} papers.`);
       if (onRunCreated) onRunCreated(res.run_id);
     } catch (err) {
       setError(err.message);
@@ -225,23 +252,23 @@ export default function SearchPanel({ onRunCreated }) {
         <div className="card-header">
           <div>
             <div className="step-kicker mono">STEP 01</div>
-            <h2>Paper Search</h2>
-            <p className="muted">Choose your research area step by step to discover reproducible papers.</p>
+            <h2>Find Papers</h2>
+            <p className="muted">Choose a field and topic to find papers with public code.</p>
           </div>
         </div>
 
         <form onSubmit={handleSearch} className="guided-flow">
-          {/* 1. Research Field */}
+          {/* 1. Field */}
           <div className="disclosure-block">
             <div className="field-group">
-              <label htmlFor="search-field">1. Research Field</label>
+              <label htmlFor="search-field">Field</label>
               <select
                 id="search-field"
                 value={field}
                 disabled={loadingTopics}
                 onChange={(e) => handleFieldChange(e.target.value)}
               >
-                <option value="">{loadingTopics ? 'Loading fields...' : 'Select a research field...'}</option>
+                <option value="">{loadingTopics ? 'Loading fields...' : 'Select a field...'}</option>
                 {fields.map((f) => (
                   <option key={f} value={f}>
                     {FIELD_LABELS[f] || f}
@@ -251,18 +278,18 @@ export default function SearchPanel({ onRunCreated }) {
             </div>
           </div>
 
-          {/* 2. Topic / Task */}
+          {/* 2. Topic */}
           {field && (
             <div className="disclosure-block reveal-in">
               <div className="field-group">
-                <label htmlFor="search-topic">2. Topic / Task</label>
+                <label htmlFor="search-topic">Topic</label>
                 <select
                   id="search-topic"
                   value={topic}
                   disabled={loadingTopics}
                   onChange={(e) => handleTopicChange(e.target.value)}
                 >
-                  <option value="">Select a topic or task...</option>
+                  <option value="">Select a topic...</option>
                   {topics.map((t) => (
                     <option key={t} value={t}>
                       {t}
@@ -273,18 +300,18 @@ export default function SearchPanel({ onRunCreated }) {
             </div>
           )}
 
-          {/* 3. Publication Venue */}
+          {/* 3. Venue */}
           {field && topic && (
             <div className="disclosure-block reveal-in">
               <div className={showVenueName ? 'form-grid-2' : ''}>
                 <div className="field-group">
-                  <label htmlFor="venue-type">3. Publication Venue</label>
+                  <label htmlFor="venue-type">Venue</label>
                   <select
                     id="venue-type"
                     value={venueType}
                     onChange={(e) => handleVenueTypeChange(e.target.value)}
                   >
-                    <option value="">Select venue preference...</option>
+                    <option value="">Select venue...</option>
                     <option value="any">Any Venue</option>
                     <option value="conference">Conference</option>
                     <option value="journal">Journal</option>
@@ -294,7 +321,7 @@ export default function SearchPanel({ onRunCreated }) {
                 {/* 4. Venue Name (if Conference or Journal) */}
                 {showVenueName && (
                   <div className="field-group reveal-in">
-                    <label htmlFor="venue-name">4. Venue Name</label>
+                    <label htmlFor="venue-name">Venue Name</label>
                     <select
                       id="venue-name"
                       value={venueName}
@@ -313,12 +340,12 @@ export default function SearchPanel({ onRunCreated }) {
             </div>
           )}
 
-          {/* 5. Publication Years + Top K Papers + Search Papers */}
+          {/* 5. Years + Top K Papers + Search Papers */}
           {field && topic && showYearsAndSearch && (
             <div className="disclosure-block reveal-in">
               <div className="form-grid-4 align-end">
                 <div className="field-group">
-                  <label htmlFor="start-year">Start Year</label>
+                  <label htmlFor="start-year">From Year</label>
                   <input
                     id="start-year"
                     type="number"
@@ -328,7 +355,7 @@ export default function SearchPanel({ onRunCreated }) {
                   />
                 </div>
                 <div className="field-group">
-                  <label htmlFor="end-year">End Year</label>
+                  <label htmlFor="end-year">To Year</label>
                   <input
                     id="end-year"
                     type="number"
@@ -364,8 +391,8 @@ export default function SearchPanel({ onRunCreated }) {
         <div className="card reveal-in">
           <div className="card-header">
             <div>
-              <h3>Search Results ({papers.length})</h3>
-              <p className="muted">{selectedIds.size} selected for PDF parsing</p>
+              <h3>Results ({papers.length})</h3>
+              <p className="muted">{selectedIds.size} selected</p>
             </div>
             <div className="row-actions">
               <button
@@ -388,7 +415,7 @@ export default function SearchPanel({ onRunCreated }) {
           <div className="parse-bar">
             <input
               type="text"
-              placeholder="Optional run label (e.g. nlp-peft)"
+              placeholder="Session name (optional, e.g. nlp-peft)"
               value={runLabel}
               onChange={(e) => setRunLabel(e.target.value)}
             />
@@ -398,7 +425,7 @@ export default function SearchPanel({ onRunCreated }) {
               disabled={parsing || selectedIds.size === 0}
               onClick={handleParseSelected}
             >
-              {parsing ? 'Parsing PDFs...' : `Parse Selected Papers (${selectedIds.size})`}
+              {parsing ? 'Parsing...' : `Parse Selected (${selectedIds.size})`}
             </button>
           </div>
 

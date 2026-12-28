@@ -36,7 +36,7 @@ export function StatusPill({ status, label }) {
 }
 
 export const PRESET_MODELS = [
-  { value: '', label: 'Backend Default' },
+  { value: '', label: 'Default' },
   { value: 'gemini-4-helium', label: 'gemini-4-helium' },
   { value: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen' },
   { value: 'gpt-4.1-mini', label: 'gpt-4.1-mini' },
@@ -48,7 +48,7 @@ export const PRESET_MODELS = [
 export function ModelSelector({ value, customValue, onChange, onCustomChange, id = 'model-select' }) {
   return (
     <div className="field-group">
-      <label htmlFor={id}>LLM Model</label>
+      <label htmlFor={id}>AI Model</label>
       <select id={id} value={value} onChange={(e) => onChange(e.target.value)}>
         {PRESET_MODELS.map((opt) => (
           <option key={opt.value || 'default'} value={opt.value}>
@@ -85,7 +85,7 @@ export function KaggleFields({ backend, token, onTokenChange }) {
         <label>Kaggle API Key</label>
         <input
           type="password"
-          placeholder="KGAT_... (uses .env if blank)"
+          placeholder="KGAT_... (optional, uses .env)"
           value={token}
           onChange={(e) => onTokenChange(e.target.value)}
         />
@@ -97,8 +97,15 @@ export function KaggleFields({ backend, token, onTokenChange }) {
 export function JsonPreview({ title, data }) {
   if (!data) return null;
   return (
-    <div className="subpanel mt-sm">
-      {title && <div className="subpanel-title">{title}</div>}
+    <div className="code-block-shell mt-sm">
+      <div className="code-header">
+        <div className="code-dots" aria-hidden="true">
+          <span className="code-dot code-dot-red" />
+          <span className="code-dot code-dot-amber" />
+          <span className="code-dot code-dot-green" />
+        </div>
+        <span className="code-title">{title || 'output.json'}</span>
+      </div>
       <pre className="code-block">{JSON.stringify(data, null, 2)}</pre>
     </div>
   );

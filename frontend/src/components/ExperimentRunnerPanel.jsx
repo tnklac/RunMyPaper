@@ -2,9 +2,14 @@ import React, { useEffect, useState } from 'react';
 import { api } from '../api.js';
 import { JsonPreview, ModelSelector, StatusPill, resolveModelValue } from './common.jsx';
 
+function getExpId(exp) {
+  return exp?.experiment_id || exp?.id || '';
+}
+
 export default function ExperimentRunnerPanel({
   activeReportPath,
   availableReports = [],
+  rankedPapers = [],
   kaggleToken = '',
   onKaggleTokenChange,
 }) {
@@ -49,7 +54,7 @@ export default function ExperimentRunnerPanel({
       setExpPayload(data);
       const list = Array.isArray(data?.experiments) ? data.experiments : [];
       setOrderedExps(list);
-      setSelectedExpIds(new Set(list.map((e) => e.id)));
+      setSelectedExpIds(new Set(list.map((e) => getExpId(e)).filter(Boolean)));
     } catch (err) {
       setError(`Failed to load experiments: ${err.message}`);
     } finally {
@@ -111,9 +116,11 @@ export default function ExperimentRunnerPanel({
 
   const handleBuild = async (e) => {
     e.preventDefault();
-    const chosenIds = orderedExps.filter((exp) => selectedExpIds.has(exp.id)).map((exp) => exp.id);
+    const chosenIds = orderedExps
+      .map((exp) => getExpId(exp))
+      .filter((id) => id && selectedExpIds.has(id));
     if (chosenIds.length === 0) {
-      setError('Select at least one experiment to build.');
+      setError('Select at least one experiment.');
       return;
     }
     setError('');
@@ -135,7 +142,7 @@ export default function ExperimentRunnerPanel({
       }
       const res = await api.buildExperiments(payload);
       setBuildResult(res);
-      setStatusMsg(`Built unified run_experiments.py for ${chosenIds.length} experiments.`);
+      setStatusMsg(`Built ${chosenIds.length} experiment${chosenIds.length === 1 ? '' : 's'}.`);
       const nextDir = outDir.trim();
       setRepairBundleDir(nextDir);
       await fetchBundleStatus(nextDir);
@@ -150,7 +157,7 @@ export default function ExperimentRunnerPanel({
     e.preventDefault();
     const ids = [...selectedFailedIds];
     if (ids.length === 0) {
-      setError('Select at least one failed job to repair.');
+      setError('Select at least one failed job.');
       return;
     }
     setError('');
@@ -171,10 +178,10 @@ export default function ExperimentRunnerPanel({
       }
       const res = await api.repairExperiments(payload);
       setRepairResult(res);
-      setStatusMsg(`Repaired & re-ran ${ids.length} selected job${ids.length === 1 ? '' : 's'}.`);
+      setStatusMsg(`Fixed & re-ran ${ids.length} job${ids.length === 1 ? '' : 's'}.`);
       await fetchBundleStatus(repairBundleDir.trim());
     } catch (err) {
-      setError(`Repair failed: ${err.message}`);
+      setError(`Fix failed: ${err.message}`);
     } finally {
       setRepairing(false);
     }
@@ -183,16 +190,25 @@ export default function ExperimentRunnerPanel({
   const failedJobs = Array.isArray(bundleStatus?.failed_jobs) ? bundleStatus.failed_jobs : [];
   const allJobs = Array.isArray(bundleStatus?.jobs) ? bundleStatus.jobs : [];
 
+  const getPaperLabel = (rp) => {
+    const file = rp.split('/').pop() || rp;
+    const match = rankedPapers.find((p) => {
+      if (p.report_path === rp) return true;
+      const shortId = (p.paper_id || '').split('/').pop();
+      return shortId && file.includes(shortId);
+    });
+    return match?.title ? `${match.title} (${file})` : file;
+  };
+
   return (
     <div className="panel-stack">
       <div className="card">
         <div className="card-header">
           <div>
             <div className="step-kicker mono">STEP 05</div>
-            <h2>Experiment Runner &amp; Failed-Job Repair</h2>
+            <h2>Run Experiments</h2>
             <p className="muted">
-              Select &amp; prioritize experiments for your chosen paper, build{' '}
-              <span className="mono">run_experiments.py</span>, and visually repair any failed jobs.
+              Pick the experiments you want to run first.
             </p>
           </div>
         </div>
@@ -208,10 +224,10 @@ export default function ExperimentRunnerPanel({
               if (e.target.value) loadExperiments(e.target.value);
             }}
           >
-            <option value="">Select an analyzed paper report...</option>
+            <option value="">Choose an analyzed paper...</option>
             {availableReports.map((rp) => (
               <option key={rp} value={rp}>
-                {rp.split('/').pop()}
+                {getPaperLabel(rp)}
               </option>
             ))}
           </select>
@@ -221,7 +237,7 @@ export default function ExperimentRunnerPanel({
             disabled={loadingExps || !reportPath.trim()}
             onClick={() => loadExperiments(reportPath)}
           >
-            {loadingExps ? 'Loading...' : 'Load Experiments'}
+            {loadingExps ? 'Loading...' : 'Load'}
           </button>
         </div>
 
@@ -236,7 +252,7 @@ export default function ExperimentRunnerPanel({
                 <button
                   type="button"
                   className="btn btn-ghost btn-sm"
-                  onClick={() => setSelectedExpIds(new Set(orderedExps.map((e) => e.id)))}
+                  onClick={() => setSelectedExpIds(new Set(orderedExps.map((e) => getExpId(e)).filter(Boolean)))}
                 >
                   Select All
                 </button>
@@ -248,7 +264,8 @@ export default function ExperimentRunnerPanel({
                       new Set(
                         orderedExps
                           .filter((e) => ['fits', 'likely_fits'].includes(String(e.hardware_fit).toLowerCase()))
-                          .map((e) => e.id)
+                          .map((e) => getExpId(e))
+                          .filter(Boolean)
                       )
                     )
                   }
@@ -266,23 +283,24 @@ export default function ExperimentRunnerPanel({
             </div>
 
             {orderedExps.length === 0 ? (
-              <p className="muted">No experiments found in this report.</p>
+              <p className="muted">No experiments found.</p>
             ) : (
               <div className="priority-list">
                 {orderedExps.map((exp, idx) => {
-                  const checked = selectedExpIds.has(exp.id);
+                  const expId = getExpId(exp);
+                  const checked = selectedExpIds.has(expId);
                   return (
-                    <div key={exp.id || idx} className={`priority-item ${checked ? 'selected' : ''}`}>
+                    <div key={expId || idx} className={`priority-item ${checked ? 'selected' : ''}`}>
                       <div className="priority-left">
                         <input
                           type="checkbox"
                           checked={checked}
-                          onChange={() => toggleExp(exp.id)}
+                          onChange={() => toggleExp(expId)}
                         />
                         <span className="mono priority-rank">#{idx + 1}</span>
                         <div>
                           <div className="cell-title">
-                            <span className="mono muted-sm">{exp.id}</span> {exp.experiment}
+                            <span className="mono muted-sm">{expId}</span> {exp.experiment}
                           </div>
                           <div className="paper-meta">
                             <StatusPill status={exp.hardware_fit || 'unknown'} />
@@ -322,7 +340,7 @@ export default function ExperimentRunnerPanel({
         <form onSubmit={handleBuild} className="form-stack mt-md">
           <div className="form-grid-4 align-end">
             <div className="field-group">
-              <label>Bundle Output Directory</label>
+              <label>Output Folder</label>
               <input
                 type="text"
                 value={outDir}
@@ -331,17 +349,17 @@ export default function ExperimentRunnerPanel({
               />
             </div>
             <div className="field-group">
-              <label>Max Parallel GPUs</label>
+              <label>GPUs</label>
               <select
                 value={maxParallelGpus}
                 onChange={(e) => setMaxParallelGpus(Number(e.target.value))}
               >
-                <option value={1}>1 GPU (T4 16GB)</option>
-                <option value={2}>2 GPUs (2&times; T4 16GB)</option>
+                <option value={1}>1 GPU</option>
+                <option value={2}>2 GPUs</option>
               </select>
             </div>
             <div className="field-group">
-              <label>Backend</label>
+              <label>Run On</label>
               <select value={backend} onChange={(e) => setBackend(e.target.value)}>
                 <option value="export_only">Export Only</option>
                 <option value="local">Local</option>
@@ -364,12 +382,12 @@ export default function ExperimentRunnerPanel({
                 checked={optimizeOrder}
                 onChange={(e) => setOptimizeOrder(e.target.checked)}
               />
-              <span>Optimize parallel order (LPT)</span>
+              <span>Run longest jobs first</span>
             </label>
 
             <div className="kaggle-inherit-note">
               <span className="muted-sm">
-                Using Kaggle API Key from Step 4 ({kaggleToken ? 'configured' : 'blank — uses .env'})
+                Using Kaggle API Key from Step 4 ({kaggleToken ? 'set' : 'uses .env'})
               </span>
               <button
                 type="button"
@@ -384,10 +402,10 @@ export default function ExperimentRunnerPanel({
           {editingKaggleKey && (
             <div className="subpanel">
               <div className="field-group">
-                <label>Kaggle API Key (shared with Step 4)</label>
+                <label>Kaggle API Key</label>
                 <input
                   type="password"
-                  placeholder="KGAT_... (uses .env if blank)"
+                  placeholder="KGAT_... (optional, uses .env)"
                   value={kaggleToken}
                   onChange={(e) => onKaggleTokenChange && onKaggleTokenChange(e.target.value)}
                 />
@@ -401,16 +419,14 @@ export default function ExperimentRunnerPanel({
               className="btn btn-primary"
               disabled={building || selectedExpIds.size === 0}
             >
-              {building
-                ? 'Building & Running...'
-                : `Build & Run Experiments (${selectedExpIds.size})`}
+              {building ? 'Building & Running...' : 'Build & Run'}
             </button>
           </div>
         </form>
 
         {buildResult && (
           <div className="subpanel mt-md">
-            <div className="subpanel-title">Build Manifest &amp; Risks</div>
+            <div className="subpanel-title">Build Summary</div>
             {Array.isArray(buildResult.assumptions) && buildResult.assumptions.length > 0 && (
               <div className="mb-sm">
                 <strong>Assumptions:</strong>
@@ -436,13 +452,13 @@ export default function ExperimentRunnerPanel({
         )}
       </div>
 
-      {/* Visual Repair Failed Jobs Panel */}
+      {/* Fix Failed Jobs Panel */}
       <div className="card">
         <div className="card-header">
           <div>
-            <h3>Repair Failed Jobs</h3>
+            <h3>Fix Failed Jobs</h3>
             <p className="muted">
-              Inspect bundle status, select failed jobs to patch, and re-run them cleanly.
+              Select failed jobs to automatically fix and re-run.
             </p>
           </div>
           <button
@@ -451,14 +467,14 @@ export default function ExperimentRunnerPanel({
             disabled={loadingBundleStatus || !repairBundleDir.trim()}
             onClick={() => fetchBundleStatus(repairBundleDir)}
           >
-            {loadingBundleStatus ? 'Refreshing...' : 'Refresh Failed Jobs'}
+            {loadingBundleStatus ? 'Refreshing...' : 'Refresh'}
           </button>
         </div>
 
         <div className="parse-bar">
           <input
             type="text"
-            placeholder="Bundle directory (e.g. experiments/runner_bundle)"
+            placeholder="Output folder (e.g. experiments/runner_bundle)"
             value={repairBundleDir}
             onChange={(e) => setRepairBundleDir(e.target.value)}
           />
@@ -468,7 +484,7 @@ export default function ExperimentRunnerPanel({
             disabled={loadingBundleStatus || !repairBundleDir.trim()}
             onClick={() => fetchBundleStatus(repairBundleDir)}
           >
-            Load Status
+            Load
           </button>
         </div>
 
@@ -481,7 +497,7 @@ export default function ExperimentRunnerPanel({
                 <strong>{failedJobs.length} failed</strong>
               </span>
             ) : (
-              <span>No <span className="mono">experiments_report.json</span> found in this directory yet.</span>
+              <span>No run results found in this folder yet.</span>
             )}
           </div>
         )}
@@ -538,7 +554,7 @@ export default function ExperimentRunnerPanel({
 
             <div className="form-grid-3 align-end">
               <div className="field-group">
-                <label>Backend</label>
+                <label>Run On</label>
                 <select value={repairBackend} onChange={(e) => setRepairBackend(e.target.value)}>
                   <option value="export_only">Export Only</option>
                   <option value="local">Local</option>
@@ -559,7 +575,7 @@ export default function ExperimentRunnerPanel({
                   style={{ width: '100%' }}
                   disabled={repairing || selectedFailedIds.size === 0}
                 >
-                  {repairing ? 'Repairing...' : `Repair & Re-run Selected Jobs (${selectedFailedIds.size})`}
+                  {repairing ? 'Fixing...' : 'Fix & Re-run'}
                 </button>
               </div>
             </div>

@@ -7,11 +7,11 @@ import RunsPanel from './components/RunsPanel.jsx';
 import SearchPanel from './components/SearchPanel.jsx';
 
 const TIMELINE_STEPS = [
-  { id: 'search', num: 1, label: 'Paper Search' },
+  { id: 'search', num: 1, label: 'Find Papers' },
   { id: 'runs', num: 2, label: 'Parse & Analyze' },
   { id: 'rerank', num: 3, label: 'Ranked Papers' },
-  { id: 'probe', num: 4, label: 'Workload Prober' },
-  { id: 'experiments', num: 5, label: 'Experiment Runner' },
+  { id: 'probe', num: 4, label: 'Test GPU Fit' },
+  { id: 'experiments', num: 5, label: 'Run Experiments' },
 ];
 
 export default function App() {
@@ -32,6 +32,7 @@ export default function App() {
   const [kaggleToken, setKaggleToken] = useState('');
   const [runsError, setRunsError] = useState('');
   const [activeStepId, setActiveStepId] = useState('search');
+  const [freshSessionKey, setFreshSessionKey] = useState(0);
 
   const sectionRefs = useRef({});
 
@@ -56,7 +57,7 @@ export default function App() {
       setRunsError('');
       setActiveRunId((prev) => {
         if (prev && normalized.some((r) => r.run_id === prev)) return prev;
-        return normalized[0]?.run_id || '';
+        return '';
       });
     } catch (err) {
       setRunsError(err.message);
@@ -86,7 +87,9 @@ export default function App() {
   }, [activeRunObj, planReportPaths]);
 
   useEffect(() => {
-    if (availableReports.length > 0 && !availableReports.includes(activeReportPath)) {
+    if (availableReports.length === 0) {
+      if (activeReportPath) setActiveReportPath('');
+    } else if (!availableReports.includes(activeReportPath)) {
       setActiveReportPath(availableReports[0]);
     }
   }, [availableReports, activeReportPath]);
@@ -192,7 +195,26 @@ export default function App() {
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-row">
-            <div className="brand-title">RunMyPaper</div>
+            <div className="brand-id">
+              <span className="brand-mark" aria-hidden="true">
+                <svg
+                  width="24"
+                  height="20"
+                  viewBox="0 0 28 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <polyline points="5.5 8.5 1.8 12.5 5.5 16.5" />
+                  <circle cx="15.4" cy="8.2" r="3" />
+                  <line x1="13.9" y1="10.8" x2="11.2" y2="18.2" />
+                  <polyline points="22.5 8.5 26.2 12.5 22.5 16.5" />
+                </svg>
+              </span>
+              <div className="brand-title">RunMyPaper</div>
+            </div>
             <button
               type="button"
               className="theme-toggle"
@@ -241,37 +263,41 @@ export default function App() {
 
         <div className="sidebar-context">
           <div className="context-head">
-            <span>Active Context</span>
+            <span>Session</span>
             <button type="button" className="link-btn" onClick={refreshRuns}>
               Refresh
             </button>
           </div>
 
           <div className="field-group">
-            <label htmlFor="sidebar-run-select">Active Run</label>
+            <label htmlFor="sidebar-run-select">Current Session</label>
             <select
               id="sidebar-run-select"
               value={activeRunId}
               onChange={(e) => {
-                setActiveRunId(e.target.value);
+                const nextId = e.target.value;
+                setActiveRunId(nextId);
+                setActiveReportPath('');
                 setPlanReportPaths([]);
                 setRankedPapers([]);
+                if (!nextId) {
+                  setFreshSessionKey((k) => k + 1);
+                  setActiveStepId('search');
+                  scrollToStep('search');
+                }
               }}
             >
-              {runs.length === 0 ? (
-                <option value="">No runs yet</option>
-              ) : (
-                runs.map((r) => (
-                  <option key={r.run_id} value={r.run_id}>
-                    {r.run_id} ({r.parsed_count ?? 0}/{r.paper_count ?? 0})
-                  </option>
-                ))
-              )}
+              <option value="">+ New Session</option>
+              {runs.map((r) => (
+                <option key={r.run_id} value={r.run_id}>
+                  {r.run_id} ({r.parsed_count ?? 0}/{r.paper_count ?? 0})
+                </option>
+              ))}
             </select>
           </div>
 
           <div className="field-group mt-sm">
-            <label htmlFor="sidebar-report-select">Active Report</label>
+            <label htmlFor="sidebar-report-select">Current Report</label>
             <select
               id="sidebar-report-select"
               value={activeReportPath}
@@ -296,13 +322,13 @@ export default function App() {
       <main className="main-content">
         <header className="topbar">
           <div>
-            <div className="topbar-kicker mono">REPRODUCIBILITY WORKBENCH</div>
-            <h1 className="topbar-title">End-to-End Paper Pipeline</h1>
+            <div className="topbar-kicker mono">PAPER WORKBENCH</div>
+            <h1 className="topbar-title">Paper-to-Experiment Pipeline</h1>
           </div>
           <div className="topbar-meta">
             {activeRunId && (
               <span className="meta-chip">
-                Run: <strong className="mono">{activeRunId}</strong>
+                Session: <strong className="mono">{activeRunId}</strong>
               </span>
             )}
             {activeReportPath && (
@@ -322,7 +348,7 @@ export default function App() {
             }}
             className="flow-section"
           >
-            <SearchPanel onRunCreated={handleRunCreated} />
+            <SearchPanel key={freshSessionKey} activeRunId={activeRunId} onRunCreated={handleRunCreated} />
           </section>
 
           {stepUnlocked.runs && (
@@ -393,6 +419,7 @@ export default function App() {
               <ExperimentRunnerPanel
                 activeReportPath={activeReportPath}
                 availableReports={availableReports}
+                rankedPapers={rankedPapers}
                 kaggleToken={kaggleToken}
                 onKaggleTokenChange={setKaggleToken}
               />

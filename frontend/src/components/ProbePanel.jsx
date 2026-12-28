@@ -94,7 +94,7 @@ export default function ProbePanel({
     e.preventDefault();
     const reportPaths = availableReports.filter((rp) => selectedReports.has(rp));
     if (reportPaths.length === 0) {
-      setError('Select at least one analyzed paper to probe.');
+      setError('Select at least one paper to test.');
       return;
     }
     setError('');
@@ -120,7 +120,7 @@ export default function ProbePanel({
       const genCount = Array.isArray(res?.generated) ? res.generated.length : reportPaths.length;
       const skipCount = Array.isArray(res?.skipped) ? res.skipped.length : 0;
       setStatusMsg(
-        `Workload probe submitted (${genCount} script${genCount === 1 ? '' : 's'} bundled${
+        `GPU test submitted (${genCount} paper${genCount === 1 ? '' : 's'}${
           skipCount > 0 ? `, ${skipCount} skipped` : ''
         }).`
       );
@@ -129,7 +129,7 @@ export default function ProbePanel({
         setSessionsOpen(true);
       }
     } catch (err) {
-      setError(`Workload probe failed: ${err.message}`);
+      setError(`GPU test failed: ${err.message}`);
     } finally {
       setRunningProbe(false);
     }
@@ -145,14 +145,14 @@ export default function ProbePanel({
       if (kaggleToken && kaggleToken.trim()) payload.kaggle_token = kaggleToken.trim();
       const res = await api.repushProbeBundle(payload);
       setProbeResult({ repush: res });
-      setStatusMsg(`Re-pushed saved bundle to Kaggle (${res.source || 'submitted'}) without re-running LLM.`);
+      setStatusMsg(`Re-ran saved test on Kaggle (${res.source || 'submitted'}).`);
       if (activeRunId) {
         const refreshed = await api.getRunKaggleSessions(activeRunId);
         setRunSessions(Array.isArray(refreshed?.sessions) ? refreshed.sessions : []);
       }
       setSessionsOpen(true);
     } catch (err) {
-      setError(`Re-push failed: ${err.message}`);
+      setError(`Re-run failed: ${err.message}`);
     } finally {
       setRepushing(false);
     }
@@ -171,7 +171,7 @@ export default function ProbePanel({
         await handleCheckSessionItem(list[0]);
       }
     } catch (err) {
-      setError(`Failed to load Kaggle sessions: ${err.message}`);
+      setError(`Failed to load Kaggle runs: ${err.message}`);
     } finally {
       setLoadingSessions(false);
     }
@@ -184,7 +184,7 @@ export default function ProbePanel({
       const res = await api.getKaggleSession(item.user, item.slug, kaggleToken);
       setKaggleSession(res);
     } catch (err) {
-      setError(`Kaggle session check failed: ${err.message}`);
+      setError(`Kaggle check failed: ${err.message}`);
     } finally {
       setCheckingKaggle(false);
     }
@@ -192,7 +192,7 @@ export default function ProbePanel({
 
   const handleImportSession = async (user, slug) => {
     if (!activeRunId) {
-      setError('Select an active run before importing Kaggle session results.');
+      setError('Select a session before importing results.');
       return;
     }
     const ref = `${user}/${slug}`;
@@ -206,14 +206,14 @@ export default function ProbePanel({
       });
       const count = res?.imported_count ?? 0;
       setStatusMsg(
-        `Imported ${count} probe result${count === 1 ? '' : 's'} and updated Ranked Papers.`
+        `Imported ${count} test result${count === 1 ? '' : 's'} and updated Ranked Papers.`
       );
       await fetchRunSessions(activeRunId);
       if (onProbesImported) {
         onProbesImported();
       }
     } catch (err) {
-      setError(`Import Kaggle session failed: ${err.message}`);
+      setError(`Import failed: ${err.message}`);
     } finally {
       setImportingSessionRef('');
     }
@@ -230,9 +230,9 @@ export default function ProbePanel({
         report_path: importReportPath.trim(),
       });
       setImportResult(res);
-      setStatusMsg('Imported probe metrics into analysis report.');
+      setStatusMsg('Imported results into paper report.');
     } catch (err) {
-      setError(`Import probe failed: ${err.message}`);
+      setError(`Import failed: ${err.message}`);
     } finally {
       setImporting(false);
     }
@@ -244,9 +244,9 @@ export default function ProbePanel({
         <div className="card-header">
           <div>
             <div className="step-kicker mono">STEP 04</div>
-            <h2>Workload Prober</h2>
+            <h2>Test GPU Fit</h2>
             <p className="muted">
-              Automatically build 1 lightweight probe script per analyzed paper and run them together in 1 parallel GPU job.
+              Run a quick GPU check to measure memory and speed.
             </p>
           </div>
         </div>
@@ -258,7 +258,7 @@ export default function ProbePanel({
           <div>
             <div className="row-between mb-xs">
               <label className="field-label-inline">
-                Analyzed Papers ({selectedReports.size}/{availableReports.length} selected)
+                Papers to Test ({selectedReports.size}/{availableReports.length} selected)
               </label>
               <div className="row-actions">
                 <button
@@ -279,7 +279,7 @@ export default function ProbePanel({
             </div>
 
             {availableReports.length === 0 ? (
-              <p className="muted">No analyzed reports available yet.</p>
+              <p className="muted">No analyzed papers yet.</p>
             ) : (
               <div className="probe-chip-grid">
                 {availableReports.map((rp) => {
@@ -303,7 +303,7 @@ export default function ProbePanel({
 
           <div className="form-grid-3 align-end">
             <div className="field-group">
-              <label htmlFor="probe-backend">Backend</label>
+              <label htmlFor="probe-backend">Run On</label>
               <select
                 id="probe-backend"
                 value={backend}
@@ -315,14 +315,14 @@ export default function ProbePanel({
               </select>
             </div>
             <div className="field-group">
-              <label htmlFor="probe-budget">Probe Budget</label>
+              <label htmlFor="probe-budget">Test Size</label>
               <select
                 id="probe-budget"
                 value={probeBudget}
                 onChange={(e) => setProbeBudget(e.target.value)}
               >
-                <option value="quick">Quick (~20 steps / batches)</option>
-                <option value="standard">Standard (~50 steps / batches)</option>
+                <option value="quick">Quick (~20 steps)</option>
+                <option value="standard">Standard (~50 steps)</option>
               </select>
             </div>
             <ModelSelector
@@ -340,7 +340,7 @@ export default function ProbePanel({
               <input
                 id="probe-kaggle-key"
                 type="password"
-                placeholder="KGAT_... (uses .env if blank)"
+                placeholder="KGAT_... (optional, uses .env)"
                 value={kaggleToken}
                 onChange={(e) => onKaggleTokenChange && onKaggleTokenChange(e.target.value)}
               />
@@ -352,7 +352,7 @@ export default function ProbePanel({
                 style={{ flex: 1 }}
                 disabled={runningProbe || repushing || selectedReports.size === 0}
               >
-                {runningProbe ? 'Running Workload Probe...' : 'Run Workload Probe'}
+                {runningProbe ? 'Running Test...' : 'Run Quick Test'}
               </button>
               {backend === 'kaggle' && (
                 <button
@@ -360,9 +360,9 @@ export default function ProbePanel({
                   className="btn btn-secondary"
                   disabled={runningProbe || repushing}
                   onClick={handleRepushLastBundle}
-                  title="Re-push the already generated run_batch_probe.py to Kaggle without calling LLM again"
+                  title="Re-run the last saved test on Kaggle without calling AI again"
                 >
-                  {repushing ? 'Re-pushing...' : 'Re-push Last Bundle'}
+                  {repushing ? 'Re-running...' : 'Re-run Last'}
                 </button>
               )}
             </div>
@@ -371,7 +371,7 @@ export default function ProbePanel({
 
         {probeResult && (
           <div className="subpanel mt-md">
-            <div className="subpanel-title">Workload Probe Output</div>
+            <div className="subpanel-title">Test Output</div>
             {Array.isArray(probeResult.skipped) && probeResult.skipped.length > 0 && (
               <div className="mb-sm">
                 <strong>Skipped:</strong>
@@ -392,10 +392,10 @@ export default function ProbePanel({
           <div className="row-between">
             <div>
               <div className="subpanel-title" style={{ marginBottom: 2 }}>
-                Check Kaggle Sessions
+                Kaggle Runs
               </div>
               <span className="muted-sm">
-                Inspect recent Kaggle kernel runs &amp; logs using your Kaggle API Key above.
+                Check status and logs for your Kaggle runs.
               </span>
             </div>
             {(sessionsOpen || runSessions.length > 0 || recentSessions.length > 0) && (
@@ -412,7 +412,7 @@ export default function ProbePanel({
           {sessionsOpen && runSessions.length > 0 && (
             <div className="mt-sm">
               <div className="subpanel-title" style={{ fontSize: '0.85rem' }}>
-                Saved Sessions for This Run
+                Runs for This Session
               </div>
               <div className="panel-stack" style={{ gap: 10 }}>
                 {runSessions.map((item) => {
@@ -444,7 +444,7 @@ export default function ProbePanel({
                           disabled={!activeRunId || checkingKaggle || Boolean(importingSessionRef)}
                           onClick={() => handleImportSession(item.user, item.slug)}
                         >
-                          {isImportingThis ? 'Importing...' : 'Download & Import'}
+                          {isImportingThis ? 'Importing...' : 'Import Results'}
                         </button>
                       </div>
                     </div>
@@ -461,7 +461,7 @@ export default function ProbePanel({
               disabled={loadingSessions || checkingKaggle}
               onClick={handleLoadMySessions}
             >
-              {loadingSessions ? 'Loading...' : 'Load All My Kaggle Sessions'}
+              {loadingSessions ? 'Loading...' : 'Check Kaggle Runs'}
             </button>
           </div>
 
@@ -481,7 +481,7 @@ export default function ProbePanel({
                         disabled={checkingKaggle}
                         onClick={() => handleCheckSessionItem(item)}
                       >
-                        Inspect
+                        Check
                       </button>
                     </div>
                   ))}
@@ -513,7 +513,7 @@ export default function ProbePanel({
                         >
                           {importingSessionRef === `${kaggleSession.user}/${kaggleSession.slug}`
                             ? 'Importing...'
-                            : 'Download & Import into Run'}
+                            : 'Import Results'}
                         </button>
                       )}
                     </div>
@@ -537,11 +537,11 @@ export default function ProbePanel({
         </div>
 
         <details className="advanced-details mt-md">
-          <summary>Advanced: Import Probe JSON</summary>
+          <summary>Manual Import (Advanced)</summary>
           <form onSubmit={handleImportProbe} className="form-stack mt-sm">
             <div className="form-grid-2">
               <div className="field-group">
-                <label>Probe Output JSON Path</label>
+                <label>Test Result JSON Path</label>
                 <input
                   type="text"
                   placeholder="experiments/probes/auto_batch/probe_result.json"
@@ -551,7 +551,7 @@ export default function ProbePanel({
                 />
               </div>
               <div className="field-group">
-                <label>Target Analysis Report Path</label>
+                <label>Paper Report Path</label>
                 <input
                   type="text"
                   list="probe-reports-datalist"
@@ -569,7 +569,7 @@ export default function ProbePanel({
             </div>
             <div className="form-actions">
               <button type="submit" className="btn btn-secondary btn-sm" disabled={importing}>
-                {importing ? 'Importing...' : 'Import Probe'}
+                {importing ? 'Importing...' : 'Import Results'}
               </button>
             </div>
             <JsonPreview title="Import Result" data={importResult} />
