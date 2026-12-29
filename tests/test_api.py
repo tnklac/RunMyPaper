@@ -552,3 +552,161 @@ class TestAPI(unittest.TestCase):
         sessions_after = json.loads((run_dir / "kaggle_sessions.json").read_text(encoding="utf-8"))
         self.assertTrue(sessions_after[0]["imported"])
         self.assertTrue((run_dir / "kaggle_probe_imports" / "batch-slug" / "batch_probe_report.json").is_file())
+
+    def test_get_failed_probes(self):
+        ws_tmp = self._workspace_tempdir()
+        runs_root = ws_tmp / "runs"
+        run_dir = runs_root / "run-probe-1"
+        run_dir.mkdir(parents=True)
+        (run_dir / "manifest.json").write_text("[]", encoding="utf-8")
+
+        out_dir = ws_tmp / "auto_batch"
+        scripts_dir = out_dir / "scripts"
+        scripts_dir.mkdir(parents=True)
+        (scripts_dir / "probe_ok.py").write_text("print('ok')\n", encoding="utf-8")
+        (scripts_dir / "probe_fail.py").write_text("raise RuntimeError('boom')\n", encoding="utf-8")
+        (scripts_dir / "probe_arm_fail.py").write_text("print('arm fail')\n", encoding="utf-8")
+
+        rel_out = str(out_dir.relative_to(Path.cwd().resolve()))
+
+        with patch.object(main, "PDF_RUNS_DIR", runs_root):
+            resp_missing = self.client.get("/probes/failed", params={"run_id": "run-probe-1", "out_dir": rel_out})
+            self.assertEqual(resp_missing.status_code, 200)
+            self.assertEqual(resp_missing.json(), {
+                "run_id": "run-probe-1",
+                "report_path": None,
+                "exists": False,
+                "total_jobs": 0,
+                "failed_jobs": [],
+            })
+
+            import_dir = run_dir / "kaggle_probe_imports" / "batch-slug"
+            import_dir.mkdir(parents=True)
+            report_path = import_dir / "batch_probe_report.json"
+            report_path.write_text(json.dumps({
+                "jobs": [
+                    {
+                        "job_id": "job_0_ok",
+                        "script": "probe_ok.py",
+                        "status": "ok",
+                        "raw_report": {"arms": [{"status": "ok"}]},
+                    },
+                    {
+                        "job_id": "job_1_fail",
+                        "script": "probe_fail.py",
+                        "status": "error",
+                        "error": "ModuleNotFoundError: foo",
+                        "stderr_tail": "Traceback line",
+                        "raw_report": None,
+                    },
+                    {
+                        "job_id": "job_2_arm_fail",
+                        "script": "probe_arm_fail.py",
+                        "status": "ok",
+                        "raw_report": {"arms": [{"status": "error", "error": "CUDA OOM"}]},
+                    },
+                    {
+                        "job_id": "job_3_missing",
+                        "script": "probe_missing.py",
+                        "status": "timeout",
+                        "error": "Timed out",
+                    },
+                ]
+            }), encoding="utf-8")
+
+            resp = self.client.get("/probes/failed", params={"run_id": "run-probe-1", "out_dir": rel_out})
+            self.assertEqual(resp.status_code, 200)
+            body = resp.json()
+            self.assertTrue(body["exists"])
+            self.assertEqual(body["total_jobs"], 4)
+            self.assertEqual(body["report_path"], str(report_path.relative_to(Path.cwd().resolve())))
+            failed = body["failed_jobs"]
+            self.assertEqual([j["script"] for j in failed], ["probe_fail.py", "probe_arm_fail.py", "probe_missing.py"])
+            self.assertEqual(failed[0]["script_path"], str((scripts_dir / "probe_fail.py").relative_to(Path.cwd().resolve())))
+            self.assertIn("ModuleNotFoundError: foo", failed[0]["error"])
+            self.assertIn("Traceback line", failed[0]["error"])
+            self.assertIn("CUDA OOM", failed[1]["error"])
+            self.assertIsNone(failed[2]["script_path"])
+
+    def test_repair_probes_selective_rebuilds_runner_and_repushes(self):
+        ws_tmp = self._workspace_tempdir()
+        runs_root = ws_tmp / "runs"
+        run_dir = runs_root / "run-probe-2"
+        run_dir.mkdir(parents=True)
+        (run_dir / "manifest.json").write_text("[]", encoding="utf-8")
+        (run_dir / "kaggle_sessions.json").write_text(json.dumps([{
+            "ref": "u1/batch-slug",
+            "user": "u1",
+            "slug": "batch-slug",
+            "url": "https://www.kaggle.com/code/u1/batch-slug",
+            "kind": "probe_batch",
+            "created_at": "2026-12-28T00:00:00+00:00",
+            "imported": True,
+        }]), encoding="utf-8")
+
+        out_dir = ws_tmp / "auto_batch"
+        scripts_dir = out_dir / "scripts"
+        scripts_dir.mkdir(parents=True)
+        (scripts_dir / "probe_ok.py").write_text("print('ok')\n", encoding="utf-8")
+        (scripts_dir / "probe_fail_a.py").write_text("print('fail a')\n", encoding="utf-8")
+        (scripts_dir / "probe_fail_b.py").write_text("print('fail b')\n", encoding="utf-8")
+        rel_out = str(out_dir.relative_to(Path.cwd().resolve()))
+
+        with patch.object(main, "PDF_RUNS_DIR", runs_root):
+            resp_404 = self.client.post("/probes/repair", json={"run_id": "run-probe-2", "out_dir": rel_out})
+            self.assertEqual(resp_404.status_code, 404)
+
+            import_dir = run_dir / "kaggle_probe_imports" / "batch-slug"
+            import_dir.mkdir(parents=True)
+            (import_dir / "batch_probe_report.json").write_text(json.dumps({
+                "jobs": [
+                    {"job_id": "j0", "script": "probe_ok.py", "status": "ok", "raw_report": {"arms": [{"status": "ok"}]}},
+                    {"job_id": "j1", "script": "probe_fail_a.py", "status": "error", "error": "err A"},
+                    {"job_id": "j2", "script": "probe_fail_b.py", "status": "error", "error": "err B"},
+                    {"job_id": "j3", "script": "probe_missing.py", "status": "error", "error": "err M"},
+                ]
+            }), encoding="utf-8")
+
+            with patch("nodes.probe_codegen_node.repair_probe_script", return_value={"script_path": str(scripts_dir / "probe_fail_a.py")}) as m_repair, \
+                 patch("tools.kaggle_mcp.save_notebook", return_value={"ref": "u1/batch-slug", "url": "https://www.kaggle.com/code/u1/batch-slug"}) as m_save:
+                resp = self.client.post("/probes/repair", json={
+                    "run_id": "run-probe-2",
+                    "out_dir": rel_out,
+                    "script_names": ["probe_fail_a.py", "probe_missing.py"],
+                    "repush": True,
+                })
+
+            self.assertEqual(resp.status_code, 200)
+            body = resp.json()
+            self.assertEqual(body["repaired_scripts"], [str((scripts_dir / "probe_fail_a.py").relative_to(Path.cwd().resolve()))])
+            self.assertEqual(body["skipped"], [{"script": "probe_missing.py", "reason": "script file not found"}])
+            self.assertEqual(body["runner_script"], str((out_dir / "run_batch_probe.py").relative_to(Path.cwd().resolve())))
+            self.assertEqual(body["repush"]["source"], "u1/batch-slug")
+
+            m_repair.assert_called_once_with(scripts_dir / "probe_fail_a.py", "err A", model_name=None)
+            m_save.assert_called_once()
+            self.assertEqual(m_save.call_args.args[0], "u1/batch-slug")
+            self.assertEqual(m_save.call_args.args[1], "Run Batch Probe")
+
+            runner_text = (out_dir / "run_batch_probe.py").read_text(encoding="utf-8")
+            self.assertIn("probe_fail_a.py", runner_text)
+            self.assertNotIn("probe_ok.py", runner_text)
+            self.assertNotIn("probe_fail_b.py", runner_text)
+
+            sessions_after = json.loads((run_dir / "kaggle_sessions.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(sessions_after), 1)
+            self.assertFalse(sessions_after[0]["imported"])
+
+            # Verify no matching failed scripts returns empty without calling repair or save
+            with patch("nodes.probe_codegen_node.repair_probe_script") as m_repair_none, \
+                 patch("tools.kaggle_mcp.save_notebook") as m_save_none:
+                resp_none = self.client.post("/probes/repair", json={
+                    "run_id": "run-probe-2",
+                    "out_dir": rel_out,
+                    "script_names": ["probe_ok.py"],
+                    "repush": True,
+                })
+            self.assertEqual(resp_none.status_code, 200)
+            self.assertEqual(resp_none.json(), {"repaired_scripts": [], "skipped": [], "repush": None})
+            m_repair_none.assert_not_called()
+            m_save_none.assert_not_called()

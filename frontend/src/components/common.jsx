@@ -45,10 +45,17 @@ export const PRESET_MODELS = [
   { value: '__custom__', label: 'Custom model...' },
 ];
 
-export function ModelSelector({ value, customValue, onChange, onCustomChange, id = 'model-select' }) {
+export function ModelSelector({
+  value,
+  customValue,
+  onChange,
+  onCustomChange,
+  id = 'model-select',
+  label = 'AI Model',
+}) {
   return (
     <div className="field-group">
-      <label htmlFor={id}>AI Model</label>
+      <label htmlFor={id}>{label}</label>
       <select id={id} value={value} onChange={(e) => onChange(e.target.value)}>
         {PRESET_MODELS.map((opt) => (
           <option key={opt.value || 'default'} value={opt.value}>

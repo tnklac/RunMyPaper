@@ -4,6 +4,10 @@ import { JsonPreview, ModelSelector, StatusPill, resolveModelValue } from './com
 
 export default function RunsPanel({
   activeRunId,
+  model = '',
+  customModel = '',
+  onModelChange,
+  onCustomModelChange,
   onRefreshRuns,
   onAnalysisComplete,
 }) {
@@ -11,12 +15,26 @@ export default function RunsPanel({
   const [loadingRun, setLoadingRun] = useState(false);
   const [uploadingId, setUploadingId] = useState('');
   const [analyzing, setAnalyzing] = useState(false);
+  const [submittingBatch, setSubmittingBatch] = useState(false);
+  const [batchJobs, setBatchJobs] = useState([]);
+  const [busyBatchId, setBusyBatchId] = useState('');
   const [resume, setResume] = useState(true);
-  const [model, setModel] = useState('');
-  const [customModel, setCustomModel] = useState('');
   const [analysisResult, setAnalysisResult] = useState(null);
   const [error, setError] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
+
+  const loadBatchJobs = async (runId) => {
+    if (!runId) {
+      setBatchJobs([]);
+      return;
+    }
+    try {
+      const res = await api.listAnalysisBatches(runId);
+      setBatchJobs(Array.isArray(res?.batches) ? res.batches : []);
+    } catch {
+      // keep quiet if run has no batch file yet
+    }
+  };
 
   const loadRunDetails = async (runId) => {
     if (!runId) {
@@ -38,6 +56,7 @@ export default function RunsPanel({
   useEffect(() => {
     setAnalysisResult(null);
     loadRunDetails(activeRunId);
+    loadBatchJobs(activeRunId);
   }, [activeRunId]);
 
   const handlePdfUpload = async (paperId, file) => {
@@ -75,6 +94,65 @@ export default function RunsPanel({
       setError(`Analysis failed: ${err.message}`);
     } finally {
       setAnalyzing(false);
+    }
+  };
+
+  const handleBatchAnalyze = async () => {
+    if (!activeRunId) return;
+    setError('');
+    setStatusMsg('');
+    setSubmittingBatch(true);
+    try {
+      const payload = { resume };
+      const resolvedModel = resolveModelValue(model, customModel);
+      if (resolvedModel) payload.model = resolvedModel;
+      const res = await api.submitAnalysisBatch(activeRunId, payload);
+      const batch = res?.batch;
+      setStatusMsg(
+        `Submitted ${batch?.provider || 'batch'} job (${batch?.batch_id || ''}) for ${batch?.paper_count ?? 0} paper(s).`
+      );
+      await loadBatchJobs(activeRunId);
+    } catch (err) {
+      setError(`Batch submit failed: ${err.message}`);
+    } finally {
+      setSubmittingBatch(false);
+    }
+  };
+
+  const handleCheckBatch = async (batchId) => {
+    if (!activeRunId || !batchId) return;
+    setError('');
+    setStatusMsg('');
+    setBusyBatchId(batchId);
+    try {
+      const res = await api.checkAnalysisBatch(activeRunId, batchId);
+      const status = res?.batch?.status || 'unknown';
+      setStatusMsg(`Batch ${batchId}: ${status}`);
+      await loadBatchJobs(activeRunId);
+    } catch (err) {
+      setError(`Status check failed: ${err.message}`);
+    } finally {
+      setBusyBatchId('');
+    }
+  };
+
+  const handleImportBatch = async (batchId) => {
+    if (!activeRunId || !batchId) return;
+    setError('');
+    setStatusMsg('');
+    setBusyBatchId(batchId);
+    try {
+      const res = await api.importAnalysisBatch(activeRunId, batchId);
+      setAnalysisResult(res);
+      const count = Array.isArray(res?.analyses) ? res.analyses.length : 0;
+      setStatusMsg(`Imported ${count} analyzed report${count === 1 ? '' : 's'} from batch.`);
+      await loadBatchJobs(activeRunId);
+      if (onRefreshRuns) await onRefreshRuns();
+      if (onAnalysisComplete && count > 0) onAnalysisComplete();
+    } catch (err) {
+      setError(`Batch import failed: ${err.message}`);
+    } finally {
+      setBusyBatchId('');
     }
   };
 
@@ -177,10 +255,11 @@ export default function RunsPanel({
           <div className="form-grid-3 align-end">
             <ModelSelector
               id="runs-model-select"
+              label="Analysis Model"
               value={model}
               customValue={customModel}
-              onChange={setModel}
-              onCustomChange={setCustomModel}
+              onChange={(val) => onModelChange && onModelChange(val)}
+              onCustomChange={(val) => onCustomModelChange && onCustomModelChange(val)}
             />
             <label className="checkbox-card">
               <input
@@ -190,18 +269,88 @@ export default function RunsPanel({
               />
               <span>Skip already analyzed</span>
             </label>
-            <div>
+            <div className="row-actions">
               <button
                 type="button"
                 className="btn btn-primary"
-                style={{ width: '100%' }}
-                disabled={analyzing}
+                style={{ flex: 1 }}
+                disabled={analyzing || submittingBatch}
                 onClick={handleAnalyze}
               >
                 {analyzing ? 'Analyzing...' : 'Analyze Papers'}
               </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={analyzing || submittingBatch}
+                onClick={handleBatchAnalyze}
+                title="Submit all parsed papers via OpenAI or Gemini Batch API (50% lower cost, async)"
+              >
+                {submittingBatch ? 'Submitting...' : 'Batch API'}
+              </button>
             </div>
           </div>
+
+          {batchJobs.length > 0 && (
+            <div className="mt-md">
+              <div className="subpanel-title">Batch API Jobs (OpenAI / Gemini)</div>
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Batch ID</th>
+                      <th>Provider / Model</th>
+                      <th>Papers</th>
+                      <th>Status</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {batchJobs.map((job) => {
+                      const isBusy = busyBatchId === job.batch_id;
+                      return (
+                        <tr key={job.batch_id}>
+                          <td className="mono">{job.batch_id}</td>
+                          <td className="mono">
+                            {job.provider} · {job.model}
+                          </td>
+                          <td>
+                            {job.imported
+                              ? `${job.imported_count ?? 0}/${job.paper_count ?? 0} imported`
+                              : `${job.paper_count ?? 0} papers`}
+                          </td>
+                          <td>
+                            <StatusPill status={job.status} />
+                          </td>
+                          <td>
+                            <div className="row-actions">
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                disabled={isBusy}
+                                onClick={() => handleCheckBatch(job.batch_id)}
+                              >
+                                {isBusy ? 'Checking...' : 'Check Status'}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                disabled={isBusy || job.status !== 'completed'}
+                                onClick={() => handleImportBatch(job.batch_id)}
+                              >
+                                Import Results
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
           <JsonPreview title="Analysis Output" data={analysisResult} />
         </div>
       </div>

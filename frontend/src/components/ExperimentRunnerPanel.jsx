@@ -10,6 +10,10 @@ export default function ExperimentRunnerPanel({
   activeReportPath,
   availableReports = [],
   rankedPapers = [],
+  model = '',
+  customModel = '',
+  onModelChange,
+  onCustomModelChange,
   kaggleToken = '',
   onKaggleTokenChange,
 }) {
@@ -23,8 +27,6 @@ export default function ExperimentRunnerPanel({
   const [outDir, setOutDir] = useState('experiments/runner_bundle');
   const [optimizeOrder, setOptimizeOrder] = useState(true);
   const [maxParallelGpus, setMaxParallelGpus] = useState(2);
-  const [model, setModel] = useState('');
-  const [customModel, setCustomModel] = useState('');
   const [backend, setBackend] = useState('export_only');
   const [editingKaggleKey, setEditingKaggleKey] = useState(false);
   const [building, setBuilding] = useState(false);
@@ -35,8 +37,6 @@ export default function ExperimentRunnerPanel({
   const [bundleStatus, setBundleStatus] = useState(null);
   const [loadingBundleStatus, setLoadingBundleStatus] = useState(false);
   const [selectedFailedIds, setSelectedFailedIds] = useState(() => new Set());
-  const [repairModel, setRepairModel] = useState('');
-  const [repairCustomModel, setRepairCustomModel] = useState('');
   const [repairBackend, setRepairBackend] = useState('export_only');
   const [repairing, setRepairing] = useState(false);
   const [repairResult, setRepairResult] = useState(null);
@@ -171,7 +171,7 @@ export default function ExperimentRunnerPanel({
         only_failed: true,
         backend: repairBackend,
       };
-      const resolvedModel = resolveModelValue(repairModel, repairCustomModel);
+      const resolvedModel = resolveModelValue(model, customModel);
       if (resolvedModel) payload.model = resolvedModel;
       if (repairBackend === 'kaggle' && kaggleToken && kaggleToken.trim()) {
         payload.kaggle_token = kaggleToken.trim();
@@ -368,10 +368,11 @@ export default function ExperimentRunnerPanel({
             </div>
             <ModelSelector
               id="runner-model-select"
+              label="Codegen Model"
               value={model}
               customValue={customModel}
-              onChange={setModel}
-              onCustomChange={setCustomModel}
+              onChange={(val) => onModelChange && onModelChange(val)}
+              onCustomChange={(val) => onCustomModelChange && onCustomModelChange(val)}
             />
           </div>
 
@@ -387,7 +388,7 @@ export default function ExperimentRunnerPanel({
 
             <div className="kaggle-inherit-note">
               <span className="muted-sm">
-                Using Kaggle API Key from Step 4 ({kaggleToken ? 'set' : 'uses .env'})
+                Using Session Kaggle API Key ({kaggleToken ? 'set' : 'uses .env'})
               </span>
               <button
                 type="button"
@@ -563,10 +564,11 @@ export default function ExperimentRunnerPanel({
               </div>
               <ModelSelector
                 id="repair-model-select"
-                value={repairModel}
-                customValue={repairCustomModel}
-                onChange={setRepairModel}
-                onCustomChange={setRepairCustomModel}
+                label="Codegen Model"
+                value={model}
+                customValue={customModel}
+                onChange={(val) => onModelChange && onModelChange(val)}
+                onCustomChange={(val) => onCustomModelChange && onCustomModelChange(val)}
               />
               <div>
                 <button

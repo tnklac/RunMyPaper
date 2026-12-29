@@ -301,6 +301,73 @@ def analyze_paper_run(run_id: str, request: AnalyzeRunRequest = Body(default_fac
     }
 
 
+@app.get("/papers/runs/{run_id}/analysis-batches")
+def list_paper_run_analysis_batches(run_id: str) -> dict:
+    from nodes.batch_analysis_node import list_analysis_batches
+
+    manifest = run_manifest(run_id)
+    return {
+        "run_id": run_id,
+        "batches": list_analysis_batches(manifest),
+    }
+
+
+@app.post("/papers/runs/{run_id}/analyze-batch")
+def submit_paper_run_analysis_batch(
+    run_id: str,
+    request: AnalyzeRunRequest = Body(default_factory=AnalyzeRunRequest),
+) -> dict:
+    from nodes.batch_analysis_node import submit_analysis_batch
+
+    manifest = run_manifest(run_id)
+    try:
+        batch = submit_analysis_batch(manifest, resume=request.resume, model_name=request.model)
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+    return {
+        "run_id": run_id,
+        "batch": batch,
+    }
+
+
+@app.get("/papers/runs/{run_id}/analysis-batches/{batch_id:path}")
+def check_paper_run_analysis_batch(run_id: str, batch_id: str) -> dict:
+    from nodes.batch_analysis_node import check_analysis_batch
+
+    manifest = run_manifest(run_id)
+    try:
+        batch = check_analysis_batch(manifest, batch_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+    return {
+        "run_id": run_id,
+        "batch": batch,
+    }
+
+
+@app.post("/papers/runs/{run_id}/analysis-batches/{batch_id:path}/import")
+def import_paper_run_analysis_batch(run_id: str, batch_id: str) -> dict:
+    from nodes.batch_analysis_node import import_analysis_batch
+
+    manifest = run_manifest(run_id)
+    try:
+        result = import_analysis_batch(manifest, batch_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+    return {
+        "run_id": run_id,
+        "batch": result["batch"],
+        "analyses": [_to_workspace_relative(path) for path in result["outputs"]],
+        "failed_items": result["failed_items"],
+    }
+
+
 @app.get("/papers/runs/{run_id}/plan")
 def plan_paper_run(run_id: str) -> dict:
     from nodes.reproduction_plan_node import reproduction_plan, rerank_plans
@@ -468,22 +535,86 @@ class RepushProbeRequest(BaseModel):
     kaggle_token: str | None = None
 
 
-@app.post("/probes/repush")
-def repush_probe_bundle(request: RepushProbeRequest) -> dict:
+class RepairProbesRequest(BaseModel):
+    run_id: str | None = None
+    report_path: str | None = None
+    out_dir: str = "experiments/probes/auto_batch"
+    script_names: list[str] | None = None
+    model: str | None = None
+    repush: bool = True
+    kaggle_token: str | None = None
+
+
+def _find_latest_probe_batch_report(run_id: str | None, out_dir: Path) -> Path | None:
+    if run_id:
+        imports_dir = run_manifest(run_id).parent / "kaggle_probe_imports"
+        if imports_dir.is_dir():
+            candidates = sorted(
+                (p for p in imports_dir.rglob("batch_probe_report.json") if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if candidates:
+                return candidates[0]
+    fallback = out_dir / "batch_probe_report.json"
+    return fallback if fallback.is_file() else None
+
+
+def _extract_failed_probe_jobs(raw_batch: dict, out_dir: Path) -> list[dict]:
+    failed: list[dict] = []
+    for job in raw_batch.get("jobs") or []:
+        if not isinstance(job, dict):
+            continue
+        raw_report = job.get("raw_report")
+        arms = raw_report.get("arms") if isinstance(raw_report, dict) else None
+        has_ok_arm = isinstance(arms, list) and any(
+            isinstance(arm, dict) and arm.get("status") == "ok" for arm in arms
+        )
+        is_failed = (
+            str(job.get("status") or "").lower() != "ok"
+            or raw_report is None
+            or not arms
+            or not has_ok_arm
+        )
+        if not is_failed:
+            continue
+
+        error_parts: list[str] = []
+        for field in ("error", "stderr_tail"):
+            val = job.get(field)
+            if val:
+                error_parts.append(str(val).strip())
+        if isinstance(arms, list):
+            for arm in arms:
+                if isinstance(arm, dict) and arm.get("error"):
+                    error_parts.append(str(arm["error"]).strip())
+        error_text = "\n".join(part for part in error_parts if part)
+
+        script_name = str(job.get("script") or "").strip()
+        script_file = (out_dir / "scripts" / script_name) if script_name else None
+        script_rel = _to_workspace_relative(script_file) if script_file and script_file.is_file() else None
+
+        failed.append({
+            "job_id": job.get("job_id"),
+            "script": job.get("script"),
+            "script_path": script_rel,
+            "status": job.get("status") or "error",
+            "error": error_text[:600],
+        })
+    return failed
+
+
+def _push_probe_runner_to_kaggle(
+    runner_path: Path,
+    run_id: str | None,
+    kaggle_token: str | None,
+) -> dict:
     from nodes.workload_probe_node import _resolve_saved_ref
     from tools import kaggle_mcp
 
-    out_path = _resolve_workspace_path(request.out_dir)
-    runner_path = out_path / "run_batch_probe.py"
-    if not runner_path.is_file():
-        raise HTTPException(
-            status_code=404,
-            detail=f"No saved batch probe script found at {_to_workspace_relative(runner_path)}. Run Workload Probe once first.",
-        )
-
     existing_ref = None
-    if request.run_id:
-        for sess in _load_run_kaggle_sessions(request.run_id):
+    if run_id:
+        for sess in _load_run_kaggle_sessions(run_id):
             if sess.get("kind") == "probe_batch" and "/" in str(sess.get("ref") or ""):
                 existing_ref = str(sess["ref"]).strip().strip("/")
                 break
@@ -492,15 +623,15 @@ def repush_probe_bundle(request: RepushProbeRequest) -> dict:
     title = "Run Batch Probe" if existing_ref else f"Run Batch Probe {ts}"
     runner_source = runner_path.read_text(encoding="utf-8")
     try:
-        save_resp = kaggle_mcp.save_notebook(existing_ref, title, runner_source, token=request.kaggle_token)
+        save_resp = kaggle_mcp.save_notebook(existing_ref, title, runner_source, token=kaggle_token)
         default_user, default_slug = existing_ref.split("/", 1) if existing_ref else ("", "run-batch-probe")
         user, slug, full_slug, _ = _resolve_saved_ref(save_resp, default_user, default_slug)
     except Exception as exc:
         _raise_pipeline_http_error(exc)
 
     url = save_resp.get("url") if isinstance(save_resp, dict) else None
-    if request.run_id:
-        sessions = [s for s in _load_run_kaggle_sessions(request.run_id) if s.get("ref") != full_slug]
+    if run_id:
+        sessions = [s for s in _load_run_kaggle_sessions(run_id) if s.get("ref") != full_slug]
         sessions.insert(0, {
             "ref": full_slug,
             "user": user,
@@ -510,7 +641,7 @@ def repush_probe_bundle(request: RepushProbeRequest) -> dict:
             "created_at": datetime.now(timezone.utc).isoformat(),
             "imported": False,
         })
-        _save_run_kaggle_sessions(request.run_id, sessions)
+        _save_run_kaggle_sessions(run_id, sessions)
 
     return {
         "status": "submitted",
@@ -518,6 +649,109 @@ def repush_probe_bundle(request: RepushProbeRequest) -> dict:
         "user": user,
         "slug": slug,
         "url": url,
+    }
+
+
+@app.post("/probes/repush")
+def repush_probe_bundle(request: RepushProbeRequest) -> dict:
+    out_path = _resolve_workspace_path(request.out_dir)
+    runner_path = out_path / "run_batch_probe.py"
+    if not runner_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=f"No saved batch probe script found at {_to_workspace_relative(runner_path)}. Run Workload Probe once first.",
+        )
+
+    return _push_probe_runner_to_kaggle(runner_path, request.run_id, request.kaggle_token)
+
+
+@app.get("/probes/failed")
+def get_failed_probes(
+    run_id: str | None = None,
+    out_dir: str = "experiments/probes/auto_batch",
+) -> dict:
+    out_path = _resolve_workspace_path(out_dir)
+    report_file = _find_latest_probe_batch_report(run_id, out_path)
+    if report_file is None:
+        return {
+            "run_id": run_id,
+            "report_path": None,
+            "exists": False,
+            "total_jobs": 0,
+            "failed_jobs": [],
+        }
+
+    raw_batch = _read_json_file(report_file)
+    jobs = raw_batch.get("jobs") or [] if isinstance(raw_batch, dict) else []
+    failed_jobs = _extract_failed_probe_jobs(raw_batch, out_path) if isinstance(raw_batch, dict) else []
+    return {
+        "run_id": run_id,
+        "report_path": _to_workspace_relative(report_file),
+        "exists": True,
+        "total_jobs": len(jobs),
+        "failed_jobs": failed_jobs,
+    }
+
+
+@app.post("/probes/repair")
+def repair_probes(request: RepairProbesRequest) -> dict:
+    from nodes.probe_codegen_node import repair_probe_script
+    from nodes.workload_probe_node import build_batch_runner_script
+
+    out_path = _resolve_workspace_path(request.out_dir)
+    if request.report_path:
+        report_file = _resolve_workspace_path(request.report_path)
+        if not report_file.is_file():
+            raise HTTPException(status_code=404, detail=f"Batch probe report not found: {report_file}")
+    else:
+        report_file = _find_latest_probe_batch_report(request.run_id, out_path)
+        if report_file is None:
+            raise HTTPException(status_code=404, detail="No batch_probe_report.json found.")
+
+    raw_batch = _read_json_file(report_file)
+    failed_jobs = _extract_failed_probe_jobs(raw_batch, out_path) if isinstance(raw_batch, dict) else []
+    if request.script_names is not None:
+        wanted = set(request.script_names)
+        failed_jobs = [job for job in failed_jobs if job.get("script") in wanted]
+
+    if not failed_jobs:
+        return {"repaired_scripts": [], "skipped": [], "repush": None}
+
+    repaired_scripts: list[str] = []
+    repaired_script_paths: list[Path] = []
+    skipped: list[dict] = []
+
+    for job in failed_jobs:
+        script_name = str(job.get("script") or "").strip()
+        script_file = (out_path / "scripts" / script_name) if script_name else None
+        if script_file is None or not script_file.is_file():
+            skipped.append({"script": job.get("script"), "reason": "script file not found"})
+            continue
+        try:
+            repair_probe_script(script_file, job.get("error") or "", model_name=request.model)
+        except Exception as exc:
+            _raise_pipeline_http_error(exc)
+        repaired_script_paths.append(script_file)
+        repaired_scripts.append(_to_workspace_relative(script_file))
+
+    runner_script: str | None = None
+    repush_info: dict | None = None
+    if repaired_script_paths:
+        out_path.mkdir(parents=True, exist_ok=True)
+        runner_path = out_path / "run_batch_probe.py"
+        runner_path.write_text(
+            build_batch_runner_script(repaired_script_paths, parallel_single_gpu=True),
+            encoding="utf-8",
+        )
+        runner_script = _to_workspace_relative(runner_path)
+        if request.repush:
+            repush_info = _push_probe_runner_to_kaggle(runner_path, request.run_id, request.kaggle_token)
+
+    return {
+        "repaired_scripts": repaired_scripts,
+        "skipped": skipped,
+        "runner_script": runner_script,
+        "repush": repush_info,
     }
 
 

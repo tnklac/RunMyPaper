@@ -7,6 +7,10 @@ export default function ProbePanel({
   activeReportPath,
   availableReports = [],
   rankedPapers = [],
+  model = '',
+  customModel = '',
+  onModelChange,
+  onCustomModelChange,
   kaggleToken = '',
   onKaggleTokenChange,
   onProbesImported,
@@ -14,8 +18,6 @@ export default function ProbePanel({
   const [selectedReports, setSelectedReports] = useState(() => new Set(availableReports));
   const [backend, setBackend] = useState('kaggle');
   const [probeBudget, setProbeBudget] = useState('standard'); // 'quick' (20) | 'standard' (50)
-  const [model, setModel] = useState('');
-  const [customModel, setCustomModel] = useState('');
   const [runningProbe, setRunningProbe] = useState(false);
   const [repushing, setRepushing] = useState(false);
   const [probeResult, setProbeResult] = useState(null);
@@ -37,6 +39,13 @@ export default function ProbePanel({
 
   const [error, setError] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
+
+  // Fix Failed Probes
+  const [failedProbesData, setFailedProbesData] = useState(null);
+  const [loadingFailedProbes, setLoadingFailedProbes] = useState(false);
+  const [selectedFailedScripts, setSelectedFailedScripts] = useState(() => new Set());
+  const [repairingProbes, setRepairingProbes] = useState(false);
+  const [repairProbesResult, setRepairProbesResult] = useState(null);
 
   // Pre-check all analyzed reports when availableReports updates
   useEffect(() => {
@@ -64,9 +73,27 @@ export default function ProbePanel({
     }
   };
 
+  const fetchFailedProbes = async (runId = activeRunId, { quiet = false } = {}) => {
+    setLoadingFailedProbes(true);
+    try {
+      const data = await api.getFailedProbes(runId || undefined);
+      setFailedProbesData(data);
+      const failed = Array.isArray(data?.failed_jobs) ? data.failed_jobs : [];
+      setSelectedFailedScripts(new Set(failed.map((j) => j.script).filter(Boolean)));
+    } catch (err) {
+      if (!quiet) {
+        setError(`Failed to load failed probes: ${err.message}`);
+      }
+    } finally {
+      setLoadingFailedProbes(false);
+    }
+  };
+
   useEffect(() => {
     setKaggleSession(null);
+    setRepairProbesResult(null);
     fetchRunSessions(activeRunId);
+    fetchFailedProbes(activeRunId, { quiet: true });
   }, [activeRunId]);
 
   useEffect(() => {
@@ -209,6 +236,7 @@ export default function ProbePanel({
         `Imported ${count} test result${count === 1 ? '' : 's'} and updated Ranked Papers.`
       );
       await fetchRunSessions(activeRunId);
+      await fetchFailedProbes(activeRunId, { quiet: true });
       if (onProbesImported) {
         onProbesImported();
       }
@@ -216,6 +244,64 @@ export default function ProbePanel({
       setError(`Import failed: ${err.message}`);
     } finally {
       setImportingSessionRef('');
+    }
+  };
+
+  const toggleFailedScript = (scriptName) => {
+    if (!scriptName) return;
+    setSelectedFailedScripts((prev) => {
+      const next = new Set(prev);
+      if (next.has(scriptName)) next.delete(scriptName);
+      else next.add(scriptName);
+      return next;
+    });
+  };
+
+  const handleRepairFailedProbes = async (e) => {
+    e.preventDefault();
+    const scriptNames = [...selectedFailedScripts];
+    if (scriptNames.length === 0) {
+      setError('Select at least one failed probe script.');
+      return;
+    }
+    setError('');
+    setStatusMsg('');
+    setRepairingProbes(true);
+    try {
+      const payload = {
+        script_names: scriptNames,
+        repush: backend === 'kaggle',
+      };
+      if (activeRunId) payload.run_id = activeRunId;
+      if (failedProbesData?.report_path) {
+        payload.report_path = failedProbesData.report_path;
+      }
+      const resolvedModel = resolveModelValue(model, customModel);
+      if (resolvedModel) payload.model = resolvedModel;
+      if (kaggleToken && kaggleToken.trim()) {
+        payload.kaggle_token = kaggleToken.trim();
+      }
+      const res = await api.repairProbes(payload);
+      setRepairProbesResult(res);
+      const repairedCount = Array.isArray(res?.repaired_scripts)
+        ? res.repaired_scripts.length
+        : 0;
+      const repushed = Boolean(res?.repush);
+      setStatusMsg(
+        `Repaired ${repairedCount} probe script${repairedCount === 1 ? '' : 's'}${
+          repushed ? ' and re-pushed to Kaggle.' : '.'
+        }`
+      );
+      if (activeRunId) {
+        await fetchRunSessions(activeRunId);
+        setSessionsOpen(true);
+      } else if (repushed) {
+        setSessionsOpen(true);
+      }
+    } catch (err) {
+      setError(`Probe repair failed: ${err.message}`);
+    } finally {
+      setRepairingProbes(false);
     }
   };
 
@@ -327,10 +413,11 @@ export default function ProbePanel({
             </div>
             <ModelSelector
               id="probe-model-select"
+              label="Codegen Model"
               value={model}
               customValue={customModel}
-              onChange={setModel}
-              onCustomChange={setCustomModel}
+              onChange={(val) => onModelChange && onModelChange(val)}
+              onCustomChange={(val) => onCustomModelChange && onCustomModelChange(val)}
             />
           </div>
 
@@ -575,6 +662,133 @@ export default function ProbePanel({
             <JsonPreview title="Import Result" data={importResult} />
           </form>
         </details>
+      </div>
+
+      {/* Fix Failed Probes Panel */}
+      <div className="card">
+        <div className="card-header">
+          <div>
+            <h3>Fix Failed Probes</h3>
+            <p className="muted">
+              Select failed probe scripts to automatically fix and re-run on Kaggle.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={loadingFailedProbes}
+            onClick={() => fetchFailedProbes(activeRunId)}
+          >
+            {loadingFailedProbes ? 'Refreshing...' : 'Refresh'}
+          </button>
+        </div>
+
+        {failedProbesData?.exists && (
+          <div className="mb-sm muted-sm">
+            Report: <span className="mono">{failedProbesData.report_path}</span> &bull;{' '}
+            {failedProbesData.total_jobs ?? 0} total job
+            {failedProbesData.total_jobs === 1 ? '' : 's'},{' '}
+            <strong>
+              {Array.isArray(failedProbesData.failed_jobs)
+                ? failedProbesData.failed_jobs.length
+                : 0}{' '}
+              failed
+            </strong>
+          </div>
+        )}
+
+        {(!Array.isArray(failedProbesData?.failed_jobs) ||
+          failedProbesData.failed_jobs.length === 0) ? (
+          <p className="muted">No failed probe jobs found for this session.</p>
+        ) : (
+          <form onSubmit={handleRepairFailedProbes} className="form-stack">
+            <div className="row-between">
+              <span className="muted-sm">
+                {selectedFailedScripts.size} of {failedProbesData.failed_jobs.length} failed probe
+                {failedProbesData.failed_jobs.length === 1 ? '' : 's'} selected
+              </span>
+              <div className="row-actions">
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() =>
+                    setSelectedFailedScripts(
+                      new Set(
+                        failedProbesData.failed_jobs.map((j) => j.script).filter(Boolean)
+                      )
+                    )
+                  }
+                >
+                  Select All
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setSelectedFailedScripts(new Set())}
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+
+            <div className="failed-jobs-list">
+              {failedProbesData.failed_jobs.map((job, idx) => {
+                const scriptName = job.script || '';
+                const checked = Boolean(scriptName) && selectedFailedScripts.has(scriptName);
+                const snippet = job.error || 'No error output captured.';
+                return (
+                  <label
+                    key={scriptName || job.job_id || `probe-${idx}`}
+                    className={`failed-job-card ${checked ? 'selected' : ''}`}
+                  >
+                    <div className="failed-job-head">
+                      <div className="row-actions">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={!scriptName}
+                          onChange={() => toggleFailedScript(scriptName)}
+                        />
+                        <span className="mono cell-title">
+                          {scriptName || job.job_id || `probe-${idx}`}
+                        </span>
+                      </div>
+                      <StatusPill status={job.status || 'error'} />
+                    </div>
+                    <pre className="failed-job-snippet">{snippet}</pre>
+                  </label>
+                );
+              })}
+            </div>
+
+            <div className="form-actions">
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={repairingProbes || selectedFailedScripts.size === 0}
+              >
+                {repairingProbes ? 'Fixing & Re-pushing...' : 'Fix & Re-push Selected'}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {repairProbesResult && (
+          <div className="alert alert-success mt-sm">
+            Repaired{' '}
+            {Array.isArray(repairProbesResult.repaired_scripts)
+              ? repairProbesResult.repaired_scripts.length
+              : 0}{' '}
+            probe script
+            {Array.isArray(repairProbesResult.repaired_scripts) &&
+            repairProbesResult.repaired_scripts.length === 1
+              ? ''
+              : 's'}
+            {repairProbesResult.repush ? ' and re-pushed to Kaggle.' : '.'}
+          </div>
+        )}
+
+        <JsonPreview title="Probe Repair Result" data={repairProbesResult} />
       </div>
     </div>
   );

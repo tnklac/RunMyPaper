@@ -1,10 +1,32 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from './api.js';
+import { ModelSelector } from './components/common.jsx';
 import ExperimentRunnerPanel from './components/ExperimentRunnerPanel.jsx';
 import ProbePanel from './components/ProbePanel.jsx';
 import RerankPanel from './components/RerankPanel.jsx';
 import RunsPanel from './components/RunsPanel.jsx';
 import SearchPanel from './components/SearchPanel.jsx';
+
+const CONTEXT_CONFIG_STORAGE_KEY = 'rmp-context-configs';
+const NEW_SESSION_CONFIG_KEY = '__new__';
+const EMPTY_CONTEXT_CONFIG = {
+  kaggleToken: '',
+  analysisModel: '',
+  analysisCustomModel: '',
+  codegenModel: '',
+  codegenCustomModel: '',
+};
+
+function loadSavedContextConfigs() {
+  try {
+    const raw = localStorage.getItem(CONTEXT_CONFIG_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
 
 const TIMELINE_STEPS = [
   { id: 'search', num: 1, label: 'Find Papers' },
@@ -29,12 +51,32 @@ export default function App() {
   const [planReportPaths, setPlanReportPaths] = useState([]);
   const [rankedPapers, setRankedPapers] = useState([]);
   const [planRefreshTrigger, setPlanRefreshTrigger] = useState(0);
-  const [kaggleToken, setKaggleToken] = useState('');
+  const [contextConfigs, setContextConfigs] = useState(loadSavedContextConfigs);
   const [runsError, setRunsError] = useState('');
   const [activeStepId, setActiveStepId] = useState('search');
   const [freshSessionKey, setFreshSessionKey] = useState(0);
 
-  const sectionRefs = useRef({});
+  const activeConfigKey = activeRunId || NEW_SESSION_CONFIG_KEY;
+  const activeConfig = useMemo(
+    () => ({ ...EMPTY_CONTEXT_CONFIG, ...(contextConfigs[activeConfigKey] || {}) }),
+    [contextConfigs, activeConfigKey]
+  );
+
+  const updateActiveConfig = useCallback(
+    (patch) => {
+      setContextConfigs((prev) => {
+        const current = { ...EMPTY_CONTEXT_CONFIG, ...(prev[activeConfigKey] || {}) };
+        const next = { ...prev, [activeConfigKey]: { ...current, ...patch } };
+        try {
+          localStorage.setItem(CONTEXT_CONFIG_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // ignore storage errors
+        }
+        return next;
+      });
+    },
+    [activeConfigKey]
+  );
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -128,59 +170,47 @@ export default function App() {
     [hasRun, hasAnalysis, hasRankedReports]
   );
 
-  const scrollToStep = useCallback((stepId) => {
-    const el = sectionRefs.current[stepId];
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      setActiveStepId(stepId);
-    }
+  const goToStep = useCallback((stepId) => {
+    setActiveStepId(stepId);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
-  // IntersectionObserver to highlight active step in left timeline
+  // Ensure activeStepId stays on an unlocked step when session context changes
   useEffect(() => {
-    const observer = new IntersectionObserver(
-      (entries) => {
-        const visible = entries
-          .filter((entry) => entry.isIntersecting)
-          .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
-        if (visible.length > 0) {
-          const id = visible[0].target.getAttribute('data-step-id');
-          if (id) setActiveStepId(id);
-        }
-      },
-      {
-        root: null,
-        rootMargin: '-15% 0px -55% 0px',
-        threshold: 0.05,
-      }
-    );
-
-    TIMELINE_STEPS.forEach((step) => {
-      const el = sectionRefs.current[step.id];
-      if (el) observer.observe(el);
-    });
-
-    return () => observer.disconnect();
-  }, [stepUnlocked]);
+    if (!stepUnlocked[activeStepId]) {
+      setActiveStepId('search');
+    }
+  }, [activeStepId, stepUnlocked]);
 
   const handleRunCreated = async (newRunId) => {
     await refreshRuns();
     if (newRunId) {
+      setContextConfigs((prev) => {
+        if (prev[newRunId]) return prev;
+        const inherited = { ...EMPTY_CONTEXT_CONFIG, ...(prev[activeConfigKey] || {}) };
+        const next = { ...prev, [newRunId]: inherited };
+        try {
+          localStorage.setItem(CONTEXT_CONFIG_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // ignore storage errors
+        }
+        return next;
+      });
       setActiveRunId(newRunId);
       setPlanReportPaths([]);
       setRankedPapers([]);
     }
-    setTimeout(() => scrollToStep('runs'), 120);
+    setTimeout(() => goToStep('runs'), 120);
   };
 
   const handleAnalysisComplete = () => {
     setPlanRefreshTrigger((n) => n + 1);
-    setTimeout(() => scrollToStep('rerank'), 150);
+    setTimeout(() => goToStep('rerank'), 150);
   };
 
   const handleSelectForExperiments = (reportPath) => {
     setActiveReportPath(reportPath);
-    setTimeout(() => scrollToStep('experiments'), 80);
+    setTimeout(() => goToStep('experiments'), 80);
   };
 
   const handleReportPathsLoaded = useCallback((map, papers) => {
@@ -247,11 +277,15 @@ export default function App() {
                 type="button"
                 disabled={!unlocked}
                 className={`timeline-item ${stateClass}`}
-                onClick={() => unlocked && scrollToStep(step.id)}
+                onClick={() => unlocked && goToStep(step.id)}
               >
                 <span className="timeline-track">
                   <span className="timeline-node">
-                    {completed && !active ? '✓' : step.num}
+                    {completed && !active ? (
+                      <span className="timeline-done-dot" aria-hidden="true" />
+                    ) : (
+                      step.num
+                    )}
                   </span>
                   {idx < TIMELINE_STEPS.length - 1 && <span className="timeline-line" />}
                 </span>
@@ -282,8 +316,7 @@ export default function App() {
                 setRankedPapers([]);
                 if (!nextId) {
                   setFreshSessionKey((k) => k + 1);
-                  setActiveStepId('search');
-                  scrollToStep('search');
+                  goToStep('search');
                 }
               }}
             >
@@ -315,6 +348,46 @@ export default function App() {
             </select>
           </div>
 
+          <div className="sidebar-divider" />
+
+          <div className="context-head">
+            <span>Config</span>
+            <span className="muted-sm">Saved per session</span>
+          </div>
+
+          <div className="field-group">
+            <label htmlFor="sidebar-kaggle-key">Kaggle API Key</label>
+            <input
+              id="sidebar-kaggle-key"
+              type="password"
+              placeholder="KGAT_... (optional)"
+              value={activeConfig.kaggleToken}
+              onChange={(e) => updateActiveConfig({ kaggleToken: e.target.value })}
+            />
+          </div>
+
+          <div className="mt-sm">
+            <ModelSelector
+              id="sidebar-analysis-model"
+              label="Analysis Model"
+              value={activeConfig.analysisModel}
+              customValue={activeConfig.analysisCustomModel}
+              onChange={(val) => updateActiveConfig({ analysisModel: val })}
+              onCustomChange={(val) => updateActiveConfig({ analysisCustomModel: val })}
+            />
+          </div>
+
+          <div className="mt-sm">
+            <ModelSelector
+              id="sidebar-codegen-model"
+              label="Codegen Model"
+              value={activeConfig.codegenModel}
+              customValue={activeConfig.codegenCustomModel}
+              onChange={(val) => updateActiveConfig({ codegenModel: val })}
+              onCustomChange={(val) => updateActiveConfig({ codegenCustomModel: val })}
+            />
+          </div>
+
           {runsError && <div className="muted-sm text-red mt-xs">{runsError}</div>}
         </div>
       </aside>
@@ -339,14 +412,11 @@ export default function App() {
           </div>
         </header>
 
-        <div className="content-body vertical-flow">
+        <div className="content-body step-stage">
           <section
             id="step-search"
             data-step-id="search"
-            ref={(el) => {
-              sectionRefs.current.search = el;
-            }}
-            className="flow-section"
+            className={`step-view ${activeStepId === 'search' ? 'is-active' : 'is-hidden'}`}
           >
             <SearchPanel key={freshSessionKey} activeRunId={activeRunId} onRunCreated={handleRunCreated} />
           </section>
@@ -355,13 +425,14 @@ export default function App() {
             <section
               id="step-runs"
               data-step-id="runs"
-              ref={(el) => {
-                sectionRefs.current.runs = el;
-              }}
-              className="flow-section reveal-in"
+              className={`step-view ${activeStepId === 'runs' ? 'is-active' : 'is-hidden'}`}
             >
               <RunsPanel
                 activeRunId={activeRunId}
+                model={activeConfig.analysisModel}
+                customModel={activeConfig.analysisCustomModel}
+                onModelChange={(val) => updateActiveConfig({ analysisModel: val })}
+                onCustomModelChange={(val) => updateActiveConfig({ analysisCustomModel: val })}
                 onRefreshRuns={refreshRuns}
                 onAnalysisComplete={handleAnalysisComplete}
               />
@@ -372,10 +443,7 @@ export default function App() {
             <section
               id="step-rerank"
               data-step-id="rerank"
-              ref={(el) => {
-                sectionRefs.current.rerank = el;
-              }}
-              className="flow-section reveal-in"
+              className={`step-view ${activeStepId === 'rerank' ? 'is-active' : 'is-hidden'}`}
             >
               <RerankPanel
                 activeRunId={activeRunId}
@@ -390,18 +458,19 @@ export default function App() {
             <section
               id="step-probe"
               data-step-id="probe"
-              ref={(el) => {
-                sectionRefs.current.probe = el;
-              }}
-              className="flow-section reveal-in"
+              className={`step-view ${activeStepId === 'probe' ? 'is-active' : 'is-hidden'}`}
             >
               <ProbePanel
                 activeRunId={activeRunId}
                 activeReportPath={activeReportPath}
                 availableReports={availableReports}
                 rankedPapers={rankedPapers}
-                kaggleToken={kaggleToken}
-                onKaggleTokenChange={setKaggleToken}
+                model={activeConfig.codegenModel}
+                customModel={activeConfig.codegenCustomModel}
+                onModelChange={(val) => updateActiveConfig({ codegenModel: val })}
+                onCustomModelChange={(val) => updateActiveConfig({ codegenCustomModel: val })}
+                kaggleToken={activeConfig.kaggleToken}
+                onKaggleTokenChange={(val) => updateActiveConfig({ kaggleToken: val })}
                 onProbesImported={() => activeRunId && setPlanRefreshTrigger((n) => n + 1)}
               />
             </section>
@@ -411,17 +480,18 @@ export default function App() {
             <section
               id="step-experiments"
               data-step-id="experiments"
-              ref={(el) => {
-                sectionRefs.current.experiments = el;
-              }}
-              className="flow-section reveal-in"
+              className={`step-view ${activeStepId === 'experiments' ? 'is-active' : 'is-hidden'}`}
             >
               <ExperimentRunnerPanel
                 activeReportPath={activeReportPath}
                 availableReports={availableReports}
                 rankedPapers={rankedPapers}
-                kaggleToken={kaggleToken}
-                onKaggleTokenChange={setKaggleToken}
+                model={activeConfig.codegenModel}
+                customModel={activeConfig.codegenCustomModel}
+                onModelChange={(val) => updateActiveConfig({ codegenModel: val })}
+                onCustomModelChange={(val) => updateActiveConfig({ codegenCustomModel: val })}
+                kaggleToken={activeConfig.kaggleToken}
+                onKaggleTokenChange={(val) => updateActiveConfig({ kaggleToken: val })}
               />
             </section>
           )}

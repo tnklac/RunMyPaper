@@ -1,19 +1,19 @@
 :root {
-  /* Developer Tools Design Tokens (Dark Default) */
+  /* Developer Tools Design Tokens (Dark Default — Mocha Blue Accent) */
   --bg: #0d0d0d;
   --bg-card: #161616;
   --bg-lighter: #1e1e1e;
-  --primary: #39ff14;
-  --primary-dark: #2ed10f;
+  --primary: #89b4fa;
+  --primary-dark: #74a5f8;
   --secondary: #0080ff;
   --text: #e4e4e7;
   --text-muted: #8a8a95;
   --border: #27272a;
-  --on-primary: #000000;
+  --on-primary: #0b1020;
 
-  --primary-soft: rgba(57, 255, 20, 0.12);
-  --primary-ring: rgba(57, 255, 20, 0.2);
-  --primary-glow: rgba(57, 255, 20, 0.3);
+  --primary-soft: rgba(137, 180, 250, 0.14);
+  --primary-ring: rgba(137, 180, 250, 0.24);
+  --primary-glow: rgba(137, 180, 250, 0.34);
   --secondary-soft: rgba(0, 128, 255, 0.14);
   --secondary-border: rgba(0, 128, 255, 0.35);
   --secondary-text: #4da6ff;
@@ -35,9 +35,9 @@
   --text-primary: var(--text);
   --text-secondary: #a1a1aa;
 
-  --green-bg: rgba(57, 255, 20, 0.12);
-  --green-text: #39ff14;
-  --green-border: rgba(57, 255, 20, 0.32);
+  --green-bg: rgba(137, 180, 250, 0.14);
+  --green-text: #89b4fa;
+  --green-border: rgba(137, 180, 250, 0.35);
 
   --blue-bg: rgba(0, 128, 255, 0.14);
   --blue-text: #4da6ff;
@@ -65,17 +65,17 @@
   --bg: #f7f8fa;
   --bg-card: #ffffff;
   --bg-lighter: #f0f2f5;
-  --primary: #16a34a;
-  --primary-dark: #15803d;
+  --primary: #1e66f5;
+  --primary-dark: #1752c8;
   --secondary: #0066cc;
   --text: #09090b;
   --text-muted: #52525b;
   --border: #e4e4e7;
   --on-primary: #ffffff;
 
-  --primary-soft: rgba(22, 163, 74, 0.1);
-  --primary-ring: rgba(22, 163, 74, 0.18);
-  --primary-glow: rgba(22, 163, 74, 0.25);
+  --primary-soft: rgba(30, 102, 245, 0.1);
+  --primary-ring: rgba(30, 102, 245, 0.2);
+  --primary-glow: rgba(30, 102, 245, 0.26);
   --secondary-soft: rgba(0, 102, 204, 0.1);
   --secondary-border: rgba(0, 102, 204, 0.3);
   --secondary-text: #0066cc;
@@ -96,9 +96,9 @@
   --text-primary: var(--text);
   --text-secondary: #3f3f46;
 
-  --green-bg: rgba(22, 163, 74, 0.1);
-  --green-text: #15803d;
-  --green-border: rgba(22, 163, 74, 0.3);
+  --green-bg: rgba(30, 102, 245, 0.1);
+  --green-text: #1752c8;
+  --green-border: rgba(30, 102, 245, 0.3);
 
   --blue-bg: rgba(0, 102, 204, 0.1);
   --blue-text: #0066cc;
@@ -340,6 +340,14 @@ h4 { font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 8px; }
   color: var(--on-primary);
 }
 
+.timeline-done-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: currentColor;
+  display: inline-block;
+}
+
 .timeline-item.completed .timeline-line {
   background: var(--primary);
 }
@@ -377,6 +385,12 @@ h4 { font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 8px; }
   border-radius: var(--radius);
   background: var(--bg-card);
   border: 1px solid var(--border);
+}
+
+.sidebar-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 14px 0 12px;
 }
 
 .context-head {
@@ -576,6 +590,51 @@ input:disabled,
 select:disabled {
   opacity: 0.55;
   cursor: not-allowed;
+}
+
+input[type='checkbox'] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  border-radius: 999px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--bg-input);
+  display: inline-grid;
+  place-content: center;
+  cursor: pointer;
+  margin: 0;
+  flex-shrink: 0;
+  transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+input[type='checkbox']::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  transform: scale(0);
+  transition: transform 0.12s ease-in-out;
+  background: var(--on-primary);
+}
+
+input[type='checkbox']:checked {
+  border-color: var(--primary);
+  background: var(--primary);
+}
+
+input[type='checkbox']:checked::before {
+  transform: scale(1);
+}
+
+input[type='checkbox']:hover:not(:disabled) {
+  border-color: var(--primary);
+}
+
+input[type='checkbox']:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--primary-ring);
 }
 
 .checkbox-card {
@@ -1062,16 +1121,18 @@ select:disabled {
   font-size: 0.84rem;
 }
 
-/* Vertical Flow & Progressive Disclosure */
-.vertical-flow {
-  display: flex;
-  flex-direction: column;
-  gap: 32px;
-  padding-bottom: 80px;
+/* Step Views & Progressive Disclosure */
+.step-stage {
+  padding-bottom: 64px;
 }
 
-.flow-section {
-  scroll-margin-top: 84px;
+.step-view.is-hidden {
+  display: none;
+}
+
+.step-view.is-active {
+  display: block;
+  animation: revealSlide 0.2s ease-out;
 }
 
 .step-kicker {

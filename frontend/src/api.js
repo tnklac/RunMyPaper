@@ -46,6 +46,22 @@ export const api = {
 
   analyzeRun: (runId, payload) => jsonPost(`/papers/runs/${encodeURIComponent(runId)}/analyze`, payload),
 
+  listAnalysisBatches: (runId) =>
+    request(`/papers/runs/${encodeURIComponent(runId)}/analysis-batches`),
+
+  submitAnalysisBatch: (runId, payload) =>
+    jsonPost(`/papers/runs/${encodeURIComponent(runId)}/analyze-batch`, payload),
+
+  checkAnalysisBatch: (runId, batchId) => {
+    const encodedBatch = String(batchId).split('/').map(encodeURIComponent).join('/');
+    return request(`/papers/runs/${encodeURIComponent(runId)}/analysis-batches/${encodedBatch}`);
+  },
+
+  importAnalysisBatch: (runId, batchId) => {
+    const encodedBatch = String(batchId).split('/').map(encodeURIComponent).join('/');
+    return jsonPost(`/papers/runs/${encodeURIComponent(runId)}/analysis-batches/${encodedBatch}/import`, {});
+  },
+
   getRunPlan: (runId) => request(`/papers/runs/${encodeURIComponent(runId)}/plan`),
 
   getReport: (reportPath) => request(`/reports?path=${encodeURIComponent(reportPath)}`),
@@ -57,6 +73,11 @@ export const api = {
   runAutoProbe: (payload) => jsonPost('/probes/run-auto', payload),
 
   repushProbeBundle: (payload) => jsonPost('/probes/repush', payload),
+
+  getFailedProbes: (runId) =>
+    request(`/probes/failed${runId ? `?run_id=${encodeURIComponent(runId)}` : ''}`),
+
+  repairProbes: (payload) => jsonPost('/probes/repair', payload),
 
   importProbe: (payload) => jsonPost('/probes/import', payload),
 

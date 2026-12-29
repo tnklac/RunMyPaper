@@ -3,6 +3,7 @@
 import json
 import os
 import ssl
+import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -47,7 +48,14 @@ def _parse_sse_json(body: str) -> dict:
     raise KaggleMCPError("Unexpected Kaggle MCP response format (missing SSE data payload).")
 
 
-def call_tool(name: str, request: dict, token: str | None = None, *, timeout: int = 60) -> dict:
+def call_tool(
+    name: str,
+    request: dict,
+    token: str | None = None,
+    *,
+    timeout: int = 60,
+    retries: int = 1,
+) -> dict:
     """Invoke a Kaggle MCP tool via JSON-RPC 2.0 over HTTPS."""
     resolved = resolve_token(token)
     body = json.dumps({
@@ -66,14 +74,21 @@ def call_tool(name: str, request: dict, token: str | None = None, *, timeout: in
             "Accept": "application/json, text/event-stream",
         },
     )
-    try:
-        with urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-    except HTTPError as exc:
-        raise KaggleMCPError(f"Kaggle MCP HTTP {exc.code} calling {name}.") from None
-    except (URLError, TimeoutError) as exc:
-        reason = getattr(exc, "reason", exc)
-        raise KaggleMCPError(f"Kaggle MCP connection error calling {name}: {reason}") from None
+    attempts = max(1, retries)
+    raw = ""
+    for attempt in range(attempts):
+        try:
+            with urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+            break
+        except HTTPError as exc:
+            raise KaggleMCPError(f"Kaggle MCP HTTP {exc.code} calling {name}.") from None
+        except (URLError, TimeoutError) as exc:
+            if attempt + 1 < attempts:
+                time.sleep(2 * (attempt + 1))
+                continue
+            reason = getattr(exc, "reason", exc)
+            raise KaggleMCPError(f"Kaggle MCP connection error calling {name}: {reason}") from None
 
     payload = _parse_sse_json(raw)
     if "error" in payload and payload["error"] is not None:
@@ -143,6 +158,7 @@ def session_status(
         "get_notebook_session_status",
         request,
         token=token,
+        retries=2,
     )
 
 
@@ -161,6 +177,7 @@ def session_output(
         "list_notebook_session_output",
         request,
         token=token,
+        retries=2,
     )
 
 
@@ -175,6 +192,7 @@ def list_my_notebooks(limit: int = 10, *, token: str | None = None) -> list[dict
         "search_notebooks",
         {"group": "profile", "pageSize": limit, "sortBy": "dateRun"},
         token=token,
+        retries=2,
     )
     kernels = resp.get("kernels")
     return kernels if isinstance(kernels, list) else []
