@@ -529,6 +529,156 @@ def run_probes_auto(request: AutoProbeRequest) -> dict:
     }
 
 
+class ImportProbeBatchRequest(BaseModel):
+    run_id: str | None = None
+    out_dir: str = "experiments/probes/auto_batch"
+    backend: Literal["local", "kaggle", "export_only"] | None = None
+    kaggle_token: str | None = None
+    wait: bool | None = None
+    run_after_import: bool = True
+
+
+def _resolve_probe_batch_state_dir(run_id: str | None, out_dir: str = "experiments/probes/auto_batch") -> Path:
+    if run_id:
+        return run_manifest(run_id).parent
+    return _resolve_workspace_path(out_dir)
+
+
+@app.get("/probes/batches")
+def list_probe_batches(run_id: str | None = None, out_dir: str = "experiments/probes/auto_batch") -> dict:
+    from nodes.batch_probe_node import list_probe_codegen_batches
+
+    state_dir = _resolve_probe_batch_state_dir(run_id, out_dir)
+    return {
+        "run_id": run_id,
+        "batches": list_probe_codegen_batches(state_dir),
+    }
+
+
+@app.post("/probes/run-auto-batch")
+def run_probes_auto_batch(request: AutoProbeRequest) -> dict:
+    from nodes.batch_probe_node import submit_probe_codegen_batch
+
+    out_path = _resolve_workspace_path(request.out_dir)
+    state_dir = _resolve_probe_batch_state_dir(request.run_id, request.out_dir)
+    report_files = [_resolve_workspace_path(raw_path) for raw_path in request.report_paths]
+    try:
+        batch = submit_probe_codegen_batch(
+            report_files,
+            out_dir=out_path,
+            state_dir=state_dir,
+            run_id=request.run_id,
+            epochs=request.epochs,
+            max_steps=request.max_steps,
+            backend=request.backend,
+            parallel_single_gpu=request.parallel_single_gpu,
+            model_name=request.model,
+        )
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+    return {
+        "run_id": request.run_id,
+        "batch": batch,
+    }
+
+
+@app.get("/probes/batches/{batch_id:path}")
+def check_probe_batch(
+    batch_id: str,
+    run_id: str | None = None,
+    out_dir: str = "experiments/probes/auto_batch",
+) -> dict:
+    from nodes.batch_probe_node import check_probe_codegen_batch
+
+    state_dir = _resolve_probe_batch_state_dir(run_id, out_dir)
+    try:
+        batch = check_probe_codegen_batch(state_dir, batch_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+    return {
+        "run_id": run_id,
+        "batch": batch,
+    }
+
+
+@app.post("/probes/batches/{batch_id:path}/import")
+def import_probe_batch(
+    batch_id: str,
+    request: ImportProbeBatchRequest = Body(default_factory=ImportProbeBatchRequest),
+) -> dict:
+    from nodes.batch_probe_node import import_probe_codegen_batch
+    from nodes.workload_probe_node import run_batch_probe
+
+    state_dir = _resolve_probe_batch_state_dir(request.run_id, request.out_dir)
+    try:
+        imported = import_probe_codegen_batch(state_dir, batch_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+
+    script_paths: list[Path] = imported["script_paths"]
+    batch_record = imported["batch"]
+    batch_run_result = None
+
+    if request.run_after_import and script_paths:
+        effective_backend = request.backend or batch_record.get("backend") or "kaggle"
+        out_path = Path(batch_record.get("out_dir") or _resolve_workspace_path(request.out_dir))
+        effective_wait = (
+            False
+            if (request.wait is None and effective_backend == "kaggle")
+            else bool(True if request.wait is None else request.wait)
+        )
+        try:
+            batch_run_result = run_batch_probe(
+                script_paths,
+                effective_backend,
+                out_dir=out_path,
+                parallel_single_gpu=bool(batch_record.get("parallel_single_gpu", True)),
+                token=request.kaggle_token,
+                wait=effective_wait,
+            )
+        except Exception as exc:
+            _raise_pipeline_http_error(exc)
+
+        run_id = request.run_id or batch_record.get("run_id")
+        if effective_backend == "kaggle" and run_id and "/" in str(batch_run_result.get("source") or ""):
+            source = str(batch_run_result["source"]).strip().strip("/")
+            user, slug = source.split("/", 1)
+            report_paths = [
+                _to_workspace_relative(Path(t["report_path"]))
+                for t in (batch_record.get("targets") or [])
+                if t.get("report_path")
+            ]
+            sessions = [s for s in _load_run_kaggle_sessions(run_id) if s.get("ref") != source]
+            sessions.insert(0, {
+                "ref": source,
+                "user": user,
+                "slug": slug,
+                "url": batch_run_result.get("url"),
+                "kind": "probe_batch",
+                "report_paths": report_paths,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "imported": False,
+            })
+            _save_run_kaggle_sessions(run_id, sessions)
+
+    generated = [
+        {**item, "script_path": _to_workspace_relative(Path(item["script_path"]))}
+        for item in imported["generated"]
+    ]
+    return {
+        "batch": batch_record,
+        "generated": generated,
+        "failed_items": imported["failed_items"],
+        "probe_run": batch_run_result,
+    }
+
+
 class RepushProbeRequest(BaseModel):
     out_dir: str = "experiments/probes/auto_batch"
     run_id: str | None = None
@@ -690,6 +840,53 @@ def get_failed_probes(
         "exists": True,
         "total_jobs": len(jobs),
         "failed_jobs": failed_jobs,
+    }
+
+
+@app.post("/probes/repair-batch")
+def repair_probes_batch(request: RepairProbesRequest) -> dict:
+    from nodes.batch_probe_node import submit_probe_repair_batch
+
+    out_path = _resolve_workspace_path(request.out_dir)
+    state_dir = _resolve_probe_batch_state_dir(request.run_id, request.out_dir)
+    if request.report_path:
+        report_file = _resolve_workspace_path(request.report_path)
+        if not report_file.is_file():
+            raise HTTPException(status_code=404, detail=f"Batch probe report not found: {report_file}")
+    else:
+        report_file = _find_latest_probe_batch_report(request.run_id, out_path)
+        if report_file is None:
+            raise HTTPException(status_code=404, detail="No batch_probe_report.json found.")
+
+    raw_batch = _read_json_file(report_file)
+    failed_jobs = _extract_failed_probe_jobs(raw_batch, out_path) if isinstance(raw_batch, dict) else []
+    if request.script_names is not None:
+        wanted = set(request.script_names)
+        failed_jobs = [job for job in failed_jobs if job.get("script") in wanted]
+
+    resolved_failed = []
+    for job in failed_jobs:
+        sname = str(job.get("script") or "").strip()
+        script_file = (out_path / "scripts" / sname) if sname else None
+        resolved_failed.append({
+            **job,
+            "script_path": str(script_file) if script_file else job.get("script_path"),
+        })
+
+    try:
+        batch = submit_probe_repair_batch(
+            resolved_failed,
+            out_dir=out_path,
+            state_dir=state_dir,
+            run_id=request.run_id,
+            backend="kaggle" if request.repush else "export_only",
+            model_name=request.model,
+        )
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+    return {
+        "run_id": request.run_id,
+        "batch": batch,
     }
 
 
@@ -1042,6 +1239,133 @@ def repair_experiments_endpoint(request: RepairExperimentsRequest) -> dict:
         return payload
     except Exception as exc:
         _raise_pipeline_http_error(exc)
+
+
+class ImportExperimentBatchRequest(BaseModel):
+    bundle_dir: str = "experiments/runner_bundle"
+    backend: Literal["export_only", "local", "kaggle"] | None = None
+    kaggle_user: str | None = None
+    kaggle_slug: str | None = None
+    kaggle_token: str | None = None
+    run_after_import: bool = True
+
+
+@app.get("/experiments/batches")
+def list_experiment_batches_endpoint(bundle_dir: str = "experiments/runner_bundle") -> dict:
+    from nodes.batch_experiment_node import list_experiment_batches
+
+    bundle_path = _resolve_workspace_path(bundle_dir)
+    return {
+        "bundle_dir": _to_workspace_relative(bundle_path),
+        "batches": list_experiment_batches(bundle_path),
+    }
+
+
+@app.post("/experiments/build-batch")
+def build_experiments_batch_endpoint(request: BuildExperimentsRequest) -> dict:
+    from nodes.batch_experiment_node import submit_experiment_build_batch
+
+    report_file = _resolve_workspace_path(request.report_path)
+    report = _read_json_file(report_file)
+    out_dir = _resolve_workspace_path(request.out_dir)
+    try:
+        batch = submit_experiment_build_batch(
+            report,
+            experiment_ids=request.experiment_ids,
+            out_dir=out_dir,
+            backend=request.backend,
+            max_parallel_gpus=request.max_parallel_gpus,
+            optimize_order=request.optimize_order,
+            model_name=request.model,
+        )
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+    return {"batch": batch}
+
+
+@app.post("/experiments/repair-batch")
+def repair_experiments_batch_endpoint(request: RepairExperimentsRequest) -> dict:
+    from nodes.batch_experiment_node import submit_experiment_repair_batch
+
+    bundle_dir = _resolve_workspace_path(request.bundle_dir)
+    if not bundle_dir.is_dir():
+        raise HTTPException(status_code=404, detail=f"Bundle directory not found: {bundle_dir}")
+    report_file = _resolve_workspace_path(request.report_path)
+    if not report_file.is_file():
+        raise HTTPException(status_code=404, detail=f"Report file not found: {report_file}")
+
+    try:
+        batch = submit_experiment_repair_batch(
+            bundle_dir,
+            report_file,
+            experiment_ids=request.experiment_ids,
+            only_failed=request.only_failed,
+            backend=request.backend,
+            model_name=request.model,
+        )
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+    return {"batch": batch}
+
+
+@app.get("/experiments/batches/{batch_id:path}")
+def check_experiment_batch_endpoint(
+    batch_id: str,
+    bundle_dir: str = "experiments/runner_bundle",
+) -> dict:
+    from nodes.batch_experiment_node import check_experiment_batch
+
+    bundle_path = _resolve_workspace_path(bundle_dir)
+    try:
+        batch = check_experiment_batch(bundle_path, batch_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+    return {"batch": batch}
+
+
+@app.post("/experiments/batches/{batch_id:path}/import")
+def import_experiment_batch_endpoint(
+    batch_id: str,
+    request: ImportExperimentBatchRequest = Body(default_factory=ImportExperimentBatchRequest),
+) -> dict:
+    from nodes.batch_experiment_node import import_experiment_batch
+    from nodes.experiment_runner_node import run_experiment_bundle
+
+    bundle_path = _resolve_workspace_path(request.bundle_dir)
+    try:
+        imported = import_experiment_batch(bundle_path, batch_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+
+    batch_record = imported["batch"]
+    run_result = None
+    effective_backend = request.backend or batch_record.get("backend") or "export_only"
+    if request.run_after_import and imported["jobs"] and effective_backend != "export_only":
+        try:
+            run_result = run_experiment_bundle(
+                imported["runner_script"],
+                effective_backend,
+                out_dir=bundle_path,
+                kaggle_user=request.kaggle_user,
+                slug=request.kaggle_slug,
+                token=request.kaggle_token,
+            )
+        except Exception as exc:
+            _raise_pipeline_http_error(exc)
+
+    return {
+        "batch": batch_record,
+        "runner_script": _to_workspace_relative(Path(imported["runner_script"])),
+        "jobs": imported["jobs"],
+        "failed_items": imported["failed_items"],
+        "run": run_result,
+    }
 
 
 def main():

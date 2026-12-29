@@ -5,6 +5,8 @@ from __future__ import annotations
 import io
 import json
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -328,6 +330,8 @@ def import_analysis_batch(
     *,
     verify_artifacts: bool = True,
     extract_resources_pass: bool = True,
+    skip_existing: bool = True,
+    max_workers: int = 5,
 ) -> dict:
     """Download completed batch outputs and write finalized analysis JSON files."""
     record = check_analysis_batch(manifest_path, batch_id)
@@ -388,19 +392,32 @@ def import_analysis_batch(
     output_dir = manifest_path.parent / "analysis"
     output_dir.mkdir(exist_ok=True)
 
+    skipped_existing: list[Path] = []
+    pending_files: list[dict] = []
+    for pf in paper_files:
+        out_name = pf["output_name"]
+        dest_path = output_dir / out_name
+        if skip_existing and dest_path.is_file():
+            skipped_existing.append(dest_path)
+            continue
+        if out_name not in raw_outputs:
+            continue
+        pending_files.append(pf)
+
     model = None
-    if extract_resources_pass:
+    if extract_resources_pass and pending_files:
         try:
             model = load_chat_model(record["model"], timeout=DEFAULT_GEMINI_TIMEOUT)
         except Exception:
             model = None
 
-    written: list[Path] = []
-    for pf in paper_files:
+    artifact_cache: dict[str, dict] = {}
+    artifact_cache_lock = threading.Lock()
+    written_map: dict[str, Path] = {}
+
+    def _finalize_one(pf: dict) -> tuple[str, Path | None, str | None]:
         out_name = pf["output_name"]
-        raw_json = raw_outputs.get(out_name)
-        if not raw_json:
-            continue
+        raw_json = raw_outputs[out_name]
         source = manifest_path.parent / pf["json"]
         try:
             analysis = PaperAnalysis.model_validate_json(raw_json)
@@ -410,25 +427,55 @@ def import_analysis_batch(
                 prepared,
                 model=model,
                 verify_artifacts=verify_artifacts,
+                artifact_cache=artifact_cache,
+                artifact_cache_lock=artifact_cache_lock,
             )
             report["paper_id"] = pf.get("id")
             report["paper_title"] = pf.get("title")
             report["source_json"] = pf.get("json")
             dest_path = output_dir / out_name
             dest_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            written.append(dest_path)
+            return out_name, dest_path, None
         except Exception as exc:
-            failed_items.append({"output_name": out_name, "error": str(exc)})
+            return out_name, None, str(exc)
+
+    if pending_files:
+        workers = max(1, min(max_workers, len(pending_files)))
+        if workers == 1:
+            results = [_finalize_one(pf) for pf in pending_files]
+        else:
+            results = []
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_finalize_one, pf) for pf in pending_files]
+                for future in as_completed(futures):
+                    results.append(future.result())
+        for out_name, dest_path, err in results:
+            if err is not None:
+                failed_items.append({"output_name": out_name, "error": err})
+            elif dest_path is not None:
+                written_map[out_name] = dest_path
+
+    # Preserve manifest order across both skipped-existing and newly written reports
+    all_outputs: list[Path] = []
+    skipped_set = {p.name for p in skipped_existing}
+    for pf in paper_files:
+        out_name = pf["output_name"]
+        if out_name in skipped_set:
+            all_outputs.append(output_dir / out_name)
+        elif out_name in written_map:
+            all_outputs.append(written_map[out_name])
 
     record.update({
         "imported": True,
-        "imported_count": len(written),
+        "imported_count": len(all_outputs),
+        "newly_imported_count": len(written_map),
+        "skipped_existing_count": len(skipped_existing),
         "failed_items": failed_items,
         "updated_at": _now_iso(),
     })
     _upsert_batch_record(manifest_path, record)
     return {
         "batch": record,
-        "outputs": written,
+        "outputs": all_outputs,
         "failed_items": failed_items,
     }

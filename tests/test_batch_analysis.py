@@ -234,6 +234,84 @@ class TestBatchAnalysis(unittest.TestCase):
         self.assertEqual(len(parsed.reported_resources), 1)
         self.assertIsNone(parsed.reported_resources[0].gpu_hours)
 
+    def test_import_skips_existing_and_caches_artifact_verification(self):
+        from nodes.analysis_node import Artifact, Experiment, ReproductionScope
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "01-W1.json").write_text("{}", encoding="utf-8")
+            (root / "02-W2.json").write_text("{}", encoding="utf-8")
+            manifest = root / "manifest.json"
+            manifest.write_text(
+                json.dumps([
+                    {"id": "W1", "title": "Paper One", "status": "parsed", "json": "01-W1.json"},
+                    {"id": "W2", "title": "Paper Two", "status": "parsed", "json": "02-W2.json"},
+                ]),
+                encoding="utf-8",
+            )
+            # Pre-create analysis for Paper One so it should be skipped on import
+            analysis_dir = root / "analysis"
+            analysis_dir.mkdir()
+            (analysis_dir / "01-W1.json").write_text('{"cached": true}\n', encoding="utf-8")
+
+            dup_url = "https://github.com/example/repo"
+            exp = Experiment(
+                experiment="Main",
+                claim="Claim",
+                importance="main",
+                required_runs=["run1"],
+                artifacts=[Artifact(kind="code", location=dup_url), Artifact(kind="code", location=dup_url)],
+                hardware_fit=[],
+                estimated_runtime=[],
+                reproduction_scope=ReproductionScope(original_setup="1 GPU", reduced_setup=None, claim_retained=None),
+                evidence=[],
+                missing_information=[],
+            )
+            sample_with_dups = PaperAnalysis(contributions=[], experiments=[exp], reproduction_proposals=[]).model_dump_json()
+            out_lines = "\n".join([
+                json.dumps({
+                    "custom_id": "01-W1.json",
+                    "response": {"body": {"choices": [{"message": {"content": sample_with_dups}}]}},
+                    "error": None,
+                }),
+                json.dumps({
+                    "custom_id": "02-W2.json",
+                    "response": {"body": {"choices": [{"message": {"content": sample_with_dups}}]}},
+                    "error": None,
+                }),
+            ]) + "\n"
+            fake_client = _FakeOpenAIClient(out_lines)
+            verify_calls = []
+
+            def fake_verify(loc):
+                verify_calls.append(loc)
+                return {"access_verified": True, "access_status": "200"}
+
+            with (
+                patch("nodes.batch_analysis_node._get_openai_client", return_value=fake_client),
+                patch("nodes.batch_analysis_node.prepare_paper_analysis_input", return_value=_fake_prepared()) as mock_prep,
+                patch("nodes.analysis_node.verify_artifact_access", side_effect=fake_verify),
+            ):
+                submit_analysis_batch(manifest, resume=False, model_name="gpt-4.1-mini")
+                mock_prep.reset_mock()
+
+                imported = import_analysis_batch(
+                    manifest,
+                    "batch_openai_1",
+                    verify_artifacts=True,
+                    extract_resources_pass=False,
+                    skip_existing=True,
+                    max_workers=4,
+                )
+                # Paper 1 was skipped, only Paper 2 was finalized
+                self.assertEqual(mock_prep.call_count, 1)
+                self.assertEqual(len(imported["outputs"]), 2)
+                self.assertEqual(imported["batch"]["skipped_existing_count"], 1)
+                self.assertEqual(imported["batch"]["newly_imported_count"], 1)
+                self.assertEqual(json.loads((analysis_dir / "01-W1.json").read_text(encoding="utf-8")), {"cached": True})
+                # Duplicate URL in Paper 2 was verified only ONCE thanks to cache
+                self.assertEqual(verify_calls, [dup_url])
+
 
 if __name__ == "__main__":
     unittest.main()
