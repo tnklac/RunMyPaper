@@ -72,12 +72,30 @@ export const api = {
 
   runAutoProbe: (payload) => jsonPost('/probes/run-auto', payload),
 
+  runAutoProbeBatch: (payload) => jsonPost('/probes/run-auto-batch', payload),
+
+  listProbeBatches: (runId) =>
+    request(`/probes/batches${runId ? `?run_id=${encodeURIComponent(runId)}` : ''}`),
+
+  checkProbeBatch: (batchId, runId) => {
+    const encodedBatch = String(batchId).split('/').map(encodeURIComponent).join('/');
+    const suffix = runId ? `?run_id=${encodeURIComponent(runId)}` : '';
+    return request(`/probes/batches/${encodedBatch}${suffix}`);
+  },
+
+  importProbeBatch: (batchId, payload) => {
+    const encodedBatch = String(batchId).split('/').map(encodeURIComponent).join('/');
+    return jsonPost(`/probes/batches/${encodedBatch}/import`, payload || {});
+  },
+
   repushProbeBundle: (payload) => jsonPost('/probes/repush', payload),
 
   getFailedProbes: (runId) =>
     request(`/probes/failed${runId ? `?run_id=${encodeURIComponent(runId)}` : ''}`),
 
   repairProbes: (payload) => jsonPost('/probes/repair', payload),
+
+  repairProbesBatch: (payload) => jsonPost('/probes/repair-batch', payload),
 
   importProbe: (payload) => jsonPost('/probes/import', payload),
 
@@ -103,8 +121,26 @@ export const api = {
 
   buildExperiments: (payload) => jsonPost('/experiments/build', payload),
 
+  buildExperimentsBatch: (payload) => jsonPost('/experiments/build-batch', payload),
+
   getExperimentBundleStatus: (bundleDir) =>
     request(`/experiments/bundle-status?bundle_dir=${encodeURIComponent(bundleDir)}`),
 
   repairExperiments: (payload) => jsonPost('/experiments/repair', payload),
+
+  repairExperimentsBatch: (payload) => jsonPost('/experiments/repair-batch', payload),
+
+  listExperimentBatches: (bundleDir) =>
+    request(`/experiments/batches${bundleDir ? `?bundle_dir=${encodeURIComponent(bundleDir)}` : ''}`),
+
+  checkExperimentBatch: (batchId, bundleDir) => {
+    const encodedBatch = String(batchId).split('/').map(encodeURIComponent).join('/');
+    const suffix = bundleDir ? `?bundle_dir=${encodeURIComponent(bundleDir)}` : '';
+    return request(`/experiments/batches/${encodedBatch}${suffix}`);
+  },
+
+  importExperimentBatch: (batchId, payload) => {
+    const encodedBatch = String(batchId).split('/').map(encodeURIComponent).join('/');
+    return jsonPost(`/experiments/batches/${encodedBatch}/import`, payload || {});
+  },
 };

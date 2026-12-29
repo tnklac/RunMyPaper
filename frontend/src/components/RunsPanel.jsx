@@ -275,18 +275,19 @@ export default function RunsPanel({
                 className="btn btn-primary"
                 style={{ flex: 1 }}
                 disabled={analyzing || submittingBatch}
-                onClick={handleAnalyze}
+                onClick={handleBatchAnalyze}
+                title="Recommended: submit all parsed papers via OpenAI or Gemini Batch API (50% lower cost, async)"
               >
-                {analyzing ? 'Analyzing...' : 'Analyze Papers'}
+                {submittingBatch ? 'Submitting Batch...' : 'Batch Analyze (50% off)'}
               </button>
               <button
                 type="button"
                 className="btn btn-secondary"
                 disabled={analyzing || submittingBatch}
-                onClick={handleBatchAnalyze}
-                title="Submit all parsed papers via OpenAI or Gemini Batch API (50% lower cost, async)"
+                onClick={handleAnalyze}
+                title="Run synchronous analysis immediately"
               >
-                {submittingBatch ? 'Submitting...' : 'Batch API'}
+                {analyzing ? 'Analyzing...' : 'Analyze Now'}
               </button>
             </div>
           </div>

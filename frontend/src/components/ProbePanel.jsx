@@ -19,6 +19,9 @@ export default function ProbePanel({
   const [backend, setBackend] = useState('kaggle');
   const [probeBudget, setProbeBudget] = useState('standard'); // 'quick' (20) | 'standard' (50)
   const [runningProbe, setRunningProbe] = useState(false);
+  const [submittingBatch, setSubmittingBatch] = useState(false);
+  const [probeBatches, setProbeBatches] = useState([]);
+  const [busyBatchId, setBusyBatchId] = useState('');
   const [repushing, setRepushing] = useState(false);
   const [probeResult, setProbeResult] = useState(null);
 
@@ -89,11 +92,21 @@ export default function ProbePanel({
     }
   };
 
+  const fetchProbeBatches = async (runId = activeRunId) => {
+    try {
+      const res = await api.listProbeBatches(runId);
+      setProbeBatches(Array.isArray(res?.batches) ? res.batches : []);
+    } catch {
+      // keep quiet if no probe batch file yet
+    }
+  };
+
   useEffect(() => {
     setKaggleSession(null);
     setRepairProbesResult(null);
     fetchRunSessions(activeRunId);
     fetchFailedProbes(activeRunId, { quiet: true });
+    fetchProbeBatches(activeRunId);
   }, [activeRunId]);
 
   useEffect(() => {
@@ -159,6 +172,93 @@ export default function ProbePanel({
       setError(`GPU test failed: ${err.message}`);
     } finally {
       setRunningProbe(false);
+    }
+  };
+
+  const handleRunAutoProbeBatch = async () => {
+    const reportPaths = availableReports.filter((rp) => selectedReports.has(rp));
+    if (reportPaths.length === 0) {
+      setError('Select at least one paper to test.');
+      return;
+    }
+    setError('');
+    setStatusMsg('');
+    setSubmittingBatch(true);
+    try {
+      const payload = {
+        report_paths: reportPaths,
+        epochs: 1,
+        max_steps: probeBudget === 'quick' ? 20 : 50,
+        backend,
+        parallel_single_gpu: true,
+        wait: backend === 'kaggle' ? false : true,
+      };
+      if (activeRunId) payload.run_id = activeRunId;
+      const resolvedModel = resolveModelValue(model, customModel);
+      if (resolvedModel) payload.model = resolvedModel;
+      const res = await api.runAutoProbeBatch(payload);
+      const batch = res?.batch;
+      setStatusMsg(
+        `Submitted ${batch?.provider || 'batch'} codegen job (${batch?.batch_id || ''}) for ${
+          batch?.script_count ?? 0
+        } paper(s).`
+      );
+      await fetchProbeBatches(activeRunId);
+    } catch (err) {
+      setError(`Batch codegen submit failed: ${err.message}`);
+    } finally {
+      setSubmittingBatch(false);
+    }
+  };
+
+  const handleCheckProbeBatch = async (batchId) => {
+    if (!batchId) return;
+    setError('');
+    setStatusMsg('');
+    setBusyBatchId(batchId);
+    try {
+      const res = await api.checkProbeBatch(batchId, activeRunId);
+      setStatusMsg(`Probe batch ${batchId}: ${res?.batch?.status || 'unknown'}`);
+      await fetchProbeBatches(activeRunId);
+    } catch (err) {
+      setError(`Batch status check failed: ${err.message}`);
+    } finally {
+      setBusyBatchId('');
+    }
+  };
+
+  const handleImportProbeBatch = async (batchId) => {
+    if (!batchId) return;
+    setError('');
+    setStatusMsg('');
+    setBusyBatchId(batchId);
+    try {
+      const payload = {
+        backend,
+        run_after_import: true,
+        wait: backend === 'kaggle' ? false : true,
+      };
+      if (activeRunId) payload.run_id = activeRunId;
+      if (kaggleToken && kaggleToken.trim()) {
+        payload.kaggle_token = kaggleToken.trim();
+      }
+      const res = await api.importProbeBatch(batchId, payload);
+      setProbeResult(res);
+      const count = Array.isArray(res?.generated) ? res.generated.length : 0;
+      setStatusMsg(
+        `Imported ${count} probe script${count === 1 ? '' : 's'}${
+          res?.probe_run ? ` and submitted to ${backend}.` : '.'
+        }`
+      );
+      await fetchProbeBatches(activeRunId);
+      if (activeRunId) {
+        await fetchRunSessions(activeRunId);
+        setSessionsOpen(true);
+      }
+    } catch (err) {
+      setError(`Batch import failed: ${err.message}`);
+    } finally {
+      setBusyBatchId('');
     }
   };
 
@@ -257,6 +357,42 @@ export default function ProbePanel({
     });
   };
 
+  const handleRepairProbesBatch = async (e) => {
+    e.preventDefault();
+    const scriptNames = [...selectedFailedScripts];
+    if (scriptNames.length === 0) {
+      setError('Select at least one failed probe to fix.');
+      return;
+    }
+    setError('');
+    setStatusMsg('');
+    setSubmittingBatch(true);
+    try {
+      const payload = {
+        script_names: scriptNames,
+        repush: backend === 'kaggle',
+      };
+      if (activeRunId) payload.run_id = activeRunId;
+      if (failedProbesData?.report_path) {
+        payload.report_path = failedProbesData.report_path;
+      }
+      const resolvedModel = resolveModelValue(model, customModel);
+      if (resolvedModel) payload.model = resolvedModel;
+      const res = await api.repairProbesBatch(payload);
+      const batch = res?.batch;
+      setStatusMsg(
+        `Submitted ${batch?.provider || 'batch'} repair job (${batch?.batch_id || ''}) for ${
+          batch?.script_count ?? scriptNames.length
+        } probe(s).`
+      );
+      await fetchProbeBatches(activeRunId);
+    } catch (err) {
+      setError(`Batch repair submit failed: ${err.message}`);
+    } finally {
+      setSubmittingBatch(false);
+    }
+  };
+
   const handleRepairFailedProbes = async (e) => {
     e.preventDefault();
     const scriptNames = [...selectedFailedScripts];
@@ -340,7 +476,7 @@ export default function ProbePanel({
         {error && <div className="alert alert-error">{error}</div>}
         {statusMsg && <div className="alert alert-success">{statusMsg}</div>}
 
-        <form onSubmit={handleRunAutoProbe} className="form-stack">
+        <form onSubmit={(e) => { e.preventDefault(); handleRunAutoProbeBatch(); }} className="form-stack">
           <div>
             <div className="row-between mb-xs">
               <label className="field-label-inline">
@@ -437,15 +573,25 @@ export default function ProbePanel({
                 type="submit"
                 className="btn btn-primary"
                 style={{ flex: 1 }}
-                disabled={runningProbe || repushing || selectedReports.size === 0}
+                disabled={runningProbe || submittingBatch || repushing || selectedReports.size === 0}
+                title="Recommended: generate all probe scripts via OpenAI or Gemini Batch API (50% lower cost, async)"
               >
-                {runningProbe ? 'Running Test...' : 'Run Quick Test'}
+                {submittingBatch ? 'Submitting Batch...' : 'Batch Generate (50% off)'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={runningProbe || submittingBatch || repushing || selectedReports.size === 0}
+                onClick={handleRunAutoProbe}
+                title="Generate and submit immediately (sync)"
+              >
+                {runningProbe ? 'Running Test...' : 'Run Now'}
               </button>
               {backend === 'kaggle' && (
                 <button
                   type="button"
                   className="btn btn-secondary"
-                  disabled={runningProbe || repushing}
+                  disabled={runningProbe || submittingBatch || repushing}
                   onClick={handleRepushLastBundle}
                   title="Re-run the last saved test on Kaggle without calling AI again"
                 >
@@ -455,6 +601,66 @@ export default function ProbePanel({
             </div>
           </div>
         </form>
+
+        {probeBatches.length > 0 && (
+          <div className="subpanel mt-md">
+            <div className="subpanel-title">Batch Codegen Jobs (OpenAI / Gemini)</div>
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Batch ID</th>
+                    <th>Provider / Model</th>
+                    <th>Scripts</th>
+                    <th>Status</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {probeBatches.map((job) => {
+                    const isBusy = busyBatchId === job.batch_id;
+                    return (
+                      <tr key={job.batch_id}>
+                        <td className="mono">{job.batch_id}</td>
+                        <td className="mono">
+                          {job.provider} · {job.model}
+                        </td>
+                        <td>
+                          {job.imported
+                            ? `${job.imported_count ?? 0}/${job.script_count ?? 0} imported`
+                            : `${job.script_count ?? 0} scripts`}
+                        </td>
+                        <td>
+                          <StatusPill status={job.status} />
+                        </td>
+                        <td>
+                          <div className="row-actions">
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              disabled={isBusy}
+                              onClick={() => handleCheckProbeBatch(job.batch_id)}
+                            >
+                              {isBusy ? 'Checking...' : 'Check Status'}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              disabled={isBusy || job.status !== 'completed'}
+                              onClick={() => handleImportProbeBatch(job.batch_id)}
+                            >
+                              Import &amp; Run
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
 
         {probeResult && (
           <div className="subpanel mt-md">
@@ -701,7 +907,7 @@ export default function ProbePanel({
           failedProbesData.failed_jobs.length === 0) ? (
           <p className="muted">No failed probe jobs found for this session.</p>
         ) : (
-          <form onSubmit={handleRepairFailedProbes} className="form-stack">
+          <form onSubmit={handleRepairProbesBatch} className="form-stack">
             <div className="row-between">
               <span className="muted-sm">
                 {selectedFailedScripts.size} of {failedProbesData.failed_jobs.length} failed probe
@@ -765,9 +971,18 @@ export default function ProbePanel({
               <button
                 type="submit"
                 className="btn btn-primary"
-                disabled={repairingProbes || selectedFailedScripts.size === 0}
+                disabled={repairingProbes || submittingBatch || selectedFailedScripts.size === 0}
+                title="Recommended: repair selected probes via OpenAI or Gemini Batch API (50% lower cost)"
               >
-                {repairingProbes ? 'Fixing & Re-pushing...' : 'Fix & Re-push Selected'}
+                {submittingBatch ? 'Submitting Repair Batch...' : 'Batch Fix Selected (50% off)'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={repairingProbes || submittingBatch || selectedFailedScripts.size === 0}
+                onClick={handleRepairFailedProbes}
+              >
+                {repairingProbes ? 'Fixing & Re-pushing...' : 'Fix Now (Sync)'}
               </button>
             </div>
           </form>

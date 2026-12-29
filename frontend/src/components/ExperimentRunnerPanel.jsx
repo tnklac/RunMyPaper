@@ -30,6 +30,9 @@ export default function ExperimentRunnerPanel({
   const [backend, setBackend] = useState('export_only');
   const [editingKaggleKey, setEditingKaggleKey] = useState(false);
   const [building, setBuilding] = useState(false);
+  const [submittingBatch, setSubmittingBatch] = useState(false);
+  const [expBatches, setExpBatches] = useState([]);
+  const [busyBatchId, setBusyBatchId] = useState('');
   const [buildResult, setBuildResult] = useState(null);
 
   // Visual Repair Failed Jobs state
@@ -114,6 +117,21 @@ export default function ExperimentRunnerPanel({
     });
   };
 
+  const fetchExperimentBatches = async (targetDir = outDir) => {
+    const clean = (targetDir || '').trim();
+    if (!clean) return;
+    try {
+      const res = await api.listExperimentBatches(clean);
+      setExpBatches(Array.isArray(res?.batches) ? res.batches : []);
+    } catch {
+      // keep quiet if no experiment batches yet
+    }
+  };
+
+  useEffect(() => {
+    fetchExperimentBatches(outDir);
+  }, [outDir]);
+
   const handleBuild = async (e) => {
     e.preventDefault();
     const chosenIds = orderedExps
@@ -150,6 +168,126 @@ export default function ExperimentRunnerPanel({
       setError(`Build failed: ${err.message}`);
     } finally {
       setBuilding(false);
+    }
+  };
+
+  const handleBuildBatch = async (e) => {
+    e.preventDefault();
+    const ids = orderedExps
+      .map((exp) => getExpId(exp))
+      .filter((id) => id && selectedExpIds.has(id));
+    if (ids.length === 0) {
+      setError('Select at least one experiment to build.');
+      return;
+    }
+    setError('');
+    setStatusMsg('');
+    setSubmittingBatch(true);
+    try {
+      const payload = {
+        report_path: reportPath.trim(),
+        experiment_ids: ids,
+        out_dir: outDir.trim(),
+        optimize_order: optimizeOrder,
+        max_parallel_gpus: Number(maxParallelGpus) || 2,
+        backend,
+      };
+      const resolvedModel = resolveModelValue(model, customModel);
+      if (resolvedModel) payload.model = resolvedModel;
+      const res = await api.buildExperimentsBatch(payload);
+      const batch = res?.batch;
+      setStatusMsg(
+        `Submitted ${batch?.provider || 'batch'} build job (${batch?.batch_id || ''}) for ${
+          batch?.script_count ?? ids.length
+        } experiment(s).`
+      );
+      await fetchExperimentBatches(outDir.trim());
+    } catch (err) {
+      setError(`Batch build submit failed: ${err.message}`);
+    } finally {
+      setSubmittingBatch(false);
+    }
+  };
+
+  const handleRepairBatch = async (e) => {
+    e.preventDefault();
+    const ids = [...selectedFailedIds];
+    if (ids.length === 0) {
+      setError('Select at least one failed job.');
+      return;
+    }
+    setError('');
+    setStatusMsg('');
+    setSubmittingBatch(true);
+    try {
+      const payload = {
+        bundle_dir: repairBundleDir.trim(),
+        report_path: bundleStatus?.report_path || `${repairBundleDir.trim().replace(/\/+$/, '')}/experiments_report.json`,
+        experiment_ids: ids,
+        only_failed: true,
+        backend: repairBackend,
+      };
+      const resolvedModel = resolveModelValue(model, customModel);
+      if (resolvedModel) payload.model = resolvedModel;
+      const res = await api.repairExperimentsBatch(payload);
+      const batch = res?.batch;
+      setStatusMsg(
+        `Submitted ${batch?.provider || 'batch'} repair job (${batch?.batch_id || ''}) for ${
+          batch?.script_count ?? ids.length
+        } job(s).`
+      );
+      await fetchExperimentBatches(repairBundleDir.trim());
+    } catch (err) {
+      setError(`Batch repair submit failed: ${err.message}`);
+    } finally {
+      setSubmittingBatch(false);
+    }
+  };
+
+  const handleCheckExpBatch = async (batchId) => {
+    if (!batchId) return;
+    setError('');
+    setStatusMsg('');
+    setBusyBatchId(batchId);
+    try {
+      const res = await api.checkExperimentBatch(batchId, outDir.trim());
+      setStatusMsg(`Experiment batch ${batchId}: ${res?.batch?.status || 'unknown'}`);
+      await fetchExperimentBatches(outDir.trim());
+    } catch (err) {
+      setError(`Batch status check failed: ${err.message}`);
+    } finally {
+      setBusyBatchId('');
+    }
+  };
+
+  const handleImportExpBatch = async (batchId) => {
+    if (!batchId) return;
+    setError('');
+    setStatusMsg('');
+    setBusyBatchId(batchId);
+    try {
+      const payload = {
+        bundle_dir: outDir.trim(),
+        backend,
+        run_after_import: backend !== 'export_only',
+      };
+      if (backend === 'kaggle' && kaggleToken && kaggleToken.trim()) {
+        payload.kaggle_token = kaggleToken.trim();
+      }
+      const res = await api.importExperimentBatch(batchId, payload);
+      setBuildResult(res);
+      const count = Array.isArray(res?.jobs) ? res.jobs.length : 0;
+      setStatusMsg(
+        `Imported ${count} experiment script${count === 1 ? '' : 's'}${
+          res?.run ? ` and ran on ${backend}.` : '.'
+        }`
+      );
+      await fetchExperimentBatches(outDir.trim());
+      await fetchBundleStatus(outDir.trim());
+    } catch (err) {
+      setError(`Batch import failed: ${err.message}`);
+    } finally {
+      setBusyBatchId('');
     }
   };
 
@@ -337,7 +475,7 @@ export default function ExperimentRunnerPanel({
           </div>
         )}
 
-        <form onSubmit={handleBuild} className="form-stack mt-md">
+        <form onSubmit={handleBuildBatch} className="form-stack mt-md">
           <div className="form-grid-4 align-end">
             <div className="field-group">
               <label>Output Folder</label>
@@ -418,12 +556,81 @@ export default function ExperimentRunnerPanel({
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={building || selectedExpIds.size === 0}
+              disabled={building || submittingBatch || selectedExpIds.size === 0}
+              title="Recommended: generate experiment scripts via OpenAI or Gemini Batch API (50% lower cost)"
             >
-              {building ? 'Building & Running...' : 'Build & Run'}
+              {submittingBatch ? 'Submitting Batch...' : 'Batch Build (50% off)'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={building || submittingBatch || selectedExpIds.size === 0}
+              onClick={handleBuild}
+            >
+              {building ? 'Building & Running...' : 'Build & Run Now'}
             </button>
           </div>
         </form>
+
+        {expBatches.length > 0 && (
+          <div className="subpanel mt-md">
+            <div className="subpanel-title">Batch Codegen Jobs (OpenAI / Gemini)</div>
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Batch ID</th>
+                    <th>Type / Model</th>
+                    <th>Scripts</th>
+                    <th>Status</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {expBatches.map((job) => {
+                    const isBusy = busyBatchId === job.batch_id;
+                    return (
+                      <tr key={job.batch_id}>
+                        <td className="mono">{job.batch_id}</td>
+                        <td className="mono">
+                          {job.kind === 'experiment_repair' ? 'repair' : 'build'} · {job.provider} · {job.model}
+                        </td>
+                        <td>
+                          {job.imported
+                            ? `${job.imported_count ?? 0}/${job.script_count ?? 0} imported`
+                            : `${job.script_count ?? 0} scripts`}
+                        </td>
+                        <td>
+                          <StatusPill status={job.status} />
+                        </td>
+                        <td>
+                          <div className="row-actions">
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              disabled={isBusy}
+                              onClick={() => handleCheckExpBatch(job.batch_id)}
+                            >
+                              {isBusy ? 'Checking...' : 'Check Status'}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              disabled={isBusy || job.status !== 'completed'}
+                              onClick={() => handleImportExpBatch(job.batch_id)}
+                            >
+                              Import &amp; Run
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
 
         {buildResult && (
           <div className="subpanel mt-md">
@@ -504,7 +711,7 @@ export default function ExperimentRunnerPanel({
         )}
 
         {failedJobs.length > 0 && (
-          <form onSubmit={handleRepairSelected} className="form-stack">
+          <form onSubmit={handleRepairBatch} className="form-stack">
             <div className="row-between">
               <span className="muted-sm">
                 {selectedFailedIds.size} of {failedJobs.length} failed job{failedJobs.length === 1 ? '' : 's'} selected
@@ -570,14 +777,23 @@ export default function ExperimentRunnerPanel({
                 onChange={(val) => onModelChange && onModelChange(val)}
                 onCustomChange={(val) => onCustomModelChange && onCustomModelChange(val)}
               />
-              <div>
+              <div className="row-actions">
                 <button
                   type="submit"
                   className="btn btn-primary"
-                  style={{ width: '100%' }}
-                  disabled={repairing || selectedFailedIds.size === 0}
+                  style={{ flex: 1 }}
+                  disabled={repairing || submittingBatch || selectedFailedIds.size === 0}
+                  title="Recommended: repair selected jobs via OpenAI or Gemini Batch API (50% lower cost)"
                 >
-                  {repairing ? 'Fixing...' : 'Fix & Re-run'}
+                  {submittingBatch ? 'Submitting...' : 'Batch Fix (50% off)'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={repairing || submittingBatch || selectedFailedIds.size === 0}
+                  onClick={handleRepairSelected}
+                >
+                  {repairing ? 'Fixing...' : 'Fix Now'}
                 </button>
               </div>
             </div>

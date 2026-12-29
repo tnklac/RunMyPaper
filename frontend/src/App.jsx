@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from './api.js';
 import { ModelSelector } from './components/common.jsx';
+import ActivityDashboard from './components/ActivityDashboard.jsx';
 import ExperimentRunnerPanel from './components/ExperimentRunnerPanel.jsx';
 import ProbePanel from './components/ProbePanel.jsx';
 import RerankPanel from './components/RerankPanel.jsx';
@@ -55,6 +56,7 @@ export default function App() {
   const [runsError, setRunsError] = useState('');
   const [activeStepId, setActiveStepId] = useState('search');
   const [freshSessionKey, setFreshSessionKey] = useState(0);
+  const [railCollapsed, setRailCollapsed] = useState(false);
 
   const activeConfigKey = activeRunId || NEW_SESSION_CONFIG_KEY;
   const activeConfig = useMemo(
@@ -497,6 +499,16 @@ export default function App() {
           )}
         </div>
       </main>
+
+      <ActivityDashboard
+        activeRunId={activeRunId}
+        activeConfig={activeConfig}
+        collapsed={railCollapsed}
+        onToggleCollapse={() => setRailCollapsed((v) => !v)}
+        onJumpToStep={(stepId) => {
+          if (stepUnlocked[stepId]) goToStep(stepId);
+        }}
+      />
     </div>
   );
 }
