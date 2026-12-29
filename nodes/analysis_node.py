@@ -5,6 +5,7 @@ import os
 import re
 import ssl
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -545,12 +546,32 @@ def finalize_paper_analysis(
     *,
     model=None,
     verify_artifacts: bool = True,
+    artifact_cache: dict[str, dict] | None = None,
+    artifact_cache_lock: threading.Lock | None = None,
 ) -> dict:
     """Post-process a parsed PaperAnalysis into the final saved report dict."""
     hardware_options = prepared["hardware_options"]
     hardware = prepared["hardware"]
     blocks = prepared["blocks"]
     truncated = prepared["truncated"]
+    cache = artifact_cache if artifact_cache is not None else {}
+
+    def _verify_cached(location: str) -> dict:
+        key = (location or "").strip()
+        if artifact_cache_lock is not None:
+            with artifact_cache_lock:
+                cached = cache.get(key)
+        else:
+            cached = cache.get(key)
+        if cached is not None:
+            return dict(cached)
+        checked = verify_artifact_access(location)
+        if artifact_cache_lock is not None:
+            with artifact_cache_lock:
+                cache[key] = dict(checked)
+        else:
+            cache[key] = dict(checked)
+        return checked
 
     result = analysis.report()
     fallback_code_urls = extract_front_matter_code_urls(blocks)
@@ -594,7 +615,7 @@ def finalize_paper_analysis(
                 experiment["artifacts"].append({"kind": "code", "location": url})
         for artifact in experiment["artifacts"]:
             if verify_artifacts:
-                artifact.update(verify_artifact_access(artifact["location"]))
+                artifact.update(_verify_cached(artifact["location"]))
             else:
                 artifact["access_verified"] = False
                 artifact["access_status"] = "skipped"
