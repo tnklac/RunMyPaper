@@ -1,15 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api.js';
-import { JsonPreview, ModelSelector, StatusPill, resolveModelValue } from './common.jsx';
+import { StatusPill, isActiveJobStatus, resolveModelValue, supportsReasoningEffort } from './common.jsx';
 
 export default function RunsPanel({
   activeRunId,
   model = '',
   customModel = '',
-  onModelChange,
-  onCustomModelChange,
+  reasoningEffort = '',
   onRefreshRuns,
   onAnalysisComplete,
+  onActivityChange,
 }) {
   const [runDetails, setRunDetails] = useState(null);
   const [loadingRun, setLoadingRun] = useState(false);
@@ -17,9 +17,9 @@ export default function RunsPanel({
   const [analyzing, setAnalyzing] = useState(false);
   const [submittingBatch, setSubmittingBatch] = useState(false);
   const [batchJobs, setBatchJobs] = useState([]);
+  const [checkingBatches, setCheckingBatches] = useState(false);
   const [busyBatchId, setBusyBatchId] = useState('');
   const [resume, setResume] = useState(true);
-  const [analysisResult, setAnalysisResult] = useState(null);
   const [error, setError] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
 
@@ -54,23 +54,24 @@ export default function RunsPanel({
   };
 
   useEffect(() => {
-    setAnalysisResult(null);
     loadRunDetails(activeRunId);
     loadBatchJobs(activeRunId);
   }, [activeRunId]);
 
-  const handlePdfUpload = async (paperId, file) => {
-    if (!file || !activeRunId) return;
+  const handlePdfUpload = async (paper, file) => {
+    const paperId = typeof paper === 'string' ? paper : paper?.id;
+    const label = (typeof paper === 'object' && paper?.title) || String(paperId || '').split('/').pop();
+    if (!file || !activeRunId || !paperId) return;
     setError('');
     setStatusMsg('');
     setUploadingId(paperId);
     try {
       await api.uploadRunPdf(activeRunId, paperId, file);
-      setStatusMsg(`Uploaded and parsed PDF for ${paperId}.`);
+      setStatusMsg(`Uploaded and parsed PDF for ${label}.`);
       await loadRunDetails(activeRunId);
       if (onRefreshRuns) await onRefreshRuns();
     } catch (err) {
-      setError(`PDF upload failed for ${paperId}: ${err.message}`);
+      setError(`PDF upload failed for ${label}: ${err.message}`);
     } finally {
       setUploadingId('');
     }
@@ -84,9 +85,13 @@ export default function RunsPanel({
     try {
       const payload = { resume };
       const resolvedModel = resolveModelValue(model, customModel);
-      if (resolvedModel) payload.model = resolvedModel;
-      const res = await api.analyzeRun(activeRunId, payload);
-      setAnalysisResult(res);
+      if (resolvedModel) {
+        payload.model = resolvedModel;
+        if (reasoningEffort && supportsReasoningEffort(resolvedModel)) {
+          payload.reasoning_effort = reasoningEffort;
+        }
+      }
+      await api.analyzeRun(activeRunId, payload);
       setStatusMsg(`Analysis done for ${activeRunId}.`);
       if (onRefreshRuns) await onRefreshRuns();
       if (onAnalysisComplete) onAnalysisComplete();
@@ -105,13 +110,19 @@ export default function RunsPanel({
     try {
       const payload = { resume };
       const resolvedModel = resolveModelValue(model, customModel);
-      if (resolvedModel) payload.model = resolvedModel;
+      if (resolvedModel) {
+        payload.model = resolvedModel;
+        if (reasoningEffort && supportsReasoningEffort(resolvedModel)) {
+          payload.reasoning_effort = reasoningEffort;
+        }
+      }
       const res = await api.submitAnalysisBatch(activeRunId, payload);
       const batch = res?.batch;
       setStatusMsg(
         `Submitted ${batch?.provider || 'batch'} job (${batch?.batch_id || ''}) for ${batch?.paper_count ?? 0} paper(s).`
       );
       await loadBatchJobs(activeRunId);
+      if (onActivityChange) onActivityChange();
     } catch (err) {
       setError(`Batch submit failed: ${err.message}`);
     } finally {
@@ -119,20 +130,24 @@ export default function RunsPanel({
     }
   };
 
-  const handleCheckBatch = async (batchId) => {
-    if (!activeRunId || !batchId) return;
+  const handleCheckAllBatches = async () => {
+    if (!activeRunId) return;
+    const active = batchJobs.filter((j) => isActiveJobStatus(j.status));
+    if (active.length === 0) return;
     setError('');
     setStatusMsg('');
-    setBusyBatchId(batchId);
+    setCheckingBatches(true);
     try {
-      const res = await api.checkAnalysisBatch(activeRunId, batchId);
-      const status = res?.batch?.status || 'unknown';
-      setStatusMsg(`Batch ${batchId}: ${status}`);
+      await Promise.allSettled(
+        active.map((j) => api.checkAnalysisBatch(activeRunId, j.batch_id))
+      );
+      setStatusMsg(`Checked ${active.length} active batch job${active.length === 1 ? '' : 's'}.`);
       await loadBatchJobs(activeRunId);
+      if (onActivityChange) onActivityChange();
     } catch (err) {
       setError(`Status check failed: ${err.message}`);
     } finally {
-      setBusyBatchId('');
+      setCheckingBatches(false);
     }
   };
 
@@ -143,14 +158,30 @@ export default function RunsPanel({
     setBusyBatchId(batchId);
     try {
       const res = await api.importAnalysisBatch(activeRunId, batchId);
-      setAnalysisResult(res);
       const count = Array.isArray(res?.analyses) ? res.analyses.length : 0;
       setStatusMsg(`Imported ${count} analyzed report${count === 1 ? '' : 's'} from batch.`);
       await loadBatchJobs(activeRunId);
+      if (onActivityChange) onActivityChange();
       if (onRefreshRuns) await onRefreshRuns();
       if (onAnalysisComplete && count > 0) onAnalysisComplete();
     } catch (err) {
       setError(`Batch import failed: ${err.message}`);
+    } finally {
+      setBusyBatchId('');
+    }
+  };
+
+  const handleDeleteBatch = async (batchId) => {
+    if (!activeRunId || !batchId) return;
+    setError('');
+    setStatusMsg('');
+    setBusyBatchId(batchId);
+    try {
+      await api.deleteAnalysisBatch(activeRunId, batchId);
+      await loadBatchJobs(activeRunId);
+      if (onActivityChange) onActivityChange();
+    } catch (err) {
+      setError(`Delete failed: ${err.message}`);
     } finally {
       setBusyBatchId('');
     }
@@ -169,9 +200,6 @@ export default function RunsPanel({
             <h2>
               Parse &amp; Analyze: <span className="mono">{activeRunId}</span>
             </h2>
-            <p className="muted">
-              Check parsed PDFs and extract experiments with AI.
-            </p>
           </div>
           <button
             type="button"
@@ -206,7 +234,6 @@ export default function RunsPanel({
                     <td className="mono">{p.rank ?? idx + 1}</td>
                     <td>
                       <div className="cell-title">{p.title || 'Untitled'}</div>
-                      <div className="mono muted-sm">{p.id}</div>
                     </td>
                     <td>
                       <StatusPill status={p.status || 'unknown'} />
@@ -235,7 +262,7 @@ export default function RunsPanel({
                               disabled={isUploading}
                               onChange={(e) => {
                                 const f = e.target.files?.[0];
-                                if (f) handlePdfUpload(p.id, f);
+                                if (f) handlePdfUpload(p, f);
                                 e.target.value = '';
                               }}
                             />
@@ -252,15 +279,7 @@ export default function RunsPanel({
 
         <div className="subpanel mt-md">
           <div className="subpanel-title">Analyze Papers</div>
-          <div className="form-grid-3 align-end">
-            <ModelSelector
-              id="runs-model-select"
-              label="Analysis Model"
-              value={model}
-              customValue={customModel}
-              onChange={(val) => onModelChange && onModelChange(val)}
-              onCustomChange={(val) => onCustomModelChange && onCustomModelChange(val)}
-            />
+          <div className="form-grid-2 align-end">
             <label className="checkbox-card">
               <input
                 type="checkbox"
@@ -276,25 +295,33 @@ export default function RunsPanel({
                 style={{ flex: 1 }}
                 disabled={analyzing || submittingBatch}
                 onClick={handleBatchAnalyze}
-                title="Recommended: submit all parsed papers via OpenAI or Gemini Batch API (50% lower cost, async)"
               >
-                {submittingBatch ? 'Submitting Batch...' : 'Batch Analyze (50% off)'}
+                {submittingBatch ? 'Submitting...' : 'Batch Analyze'}
               </button>
               <button
                 type="button"
                 className="btn btn-secondary"
                 disabled={analyzing || submittingBatch}
                 onClick={handleAnalyze}
-                title="Run synchronous analysis immediately"
               >
-                {analyzing ? 'Analyzing...' : 'Analyze Now'}
+                {analyzing ? 'Analyzing...' : 'Run Now'}
               </button>
             </div>
           </div>
 
           {batchJobs.length > 0 && (
             <div className="mt-md">
-              <div className="subpanel-title">Batch API Jobs (OpenAI / Gemini)</div>
+              <div className="row-between mb-xs">
+                <div className="subpanel-title" style={{ marginBottom: 0 }}>Batch Jobs</div>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={checkingBatches || !batchJobs.some((j) => isActiveJobStatus(j.status))}
+                  onClick={handleCheckAllBatches}
+                >
+                  {checkingBatches ? 'Checking...' : 'Check Status'}
+                </button>
+              </div>
               <div className="table-wrap">
                 <table className="data-table">
                   <thead>
@@ -327,19 +354,24 @@ export default function RunsPanel({
                             <div className="row-actions">
                               <button
                                 type="button"
-                                className="btn btn-secondary btn-sm"
-                                disabled={isBusy}
-                                onClick={() => handleCheckBatch(job.batch_id)}
+                                className="btn btn-primary btn-sm"
+                                disabled={isBusy || checkingBatches || job.status !== 'completed'}
+                                onClick={() => handleImportBatch(job.batch_id)}
                               >
-                                {isBusy ? 'Checking...' : 'Check Status'}
+                                {isBusy ? 'Importing...' : 'Import Results'}
                               </button>
                               <button
                                 type="button"
-                                className="btn btn-primary btn-sm"
-                                disabled={isBusy || job.status !== 'completed'}
-                                onClick={() => handleImportBatch(job.batch_id)}
+                                className="btn btn-ghost btn-sm"
+                                disabled={isBusy || checkingBatches || isActiveJobStatus(job.status)}
+                                title={
+                                  isActiveJobStatus(job.status)
+                                    ? 'Cannot delete queued/running job'
+                                    : 'Delete batch job'
+                                }
+                                onClick={() => handleDeleteBatch(job.batch_id)}
                               >
-                                Import Results
+                                Delete
                               </button>
                             </div>
                           </td>
@@ -352,7 +384,6 @@ export default function RunsPanel({
             </div>
           )}
 
-          <JsonPreview title="Analysis Output" data={analysisResult} />
         </div>
       </div>
     </div>

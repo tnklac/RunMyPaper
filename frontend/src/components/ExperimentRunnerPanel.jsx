@@ -1,22 +1,34 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api.js';
-import { JsonPreview, ModelSelector, StatusPill, resolveModelValue } from './common.jsx';
+import {
+  StatusPill,
+  extractStatusString,
+  isActiveJobStatus,
+  loadKaggleStatusCache,
+  removeKaggleStatusCache,
+  resolveModelValue,
+  saveKaggleStatusCache,
+  supportsReasoningEffort,
+} from './common.jsx';
 
 function getExpId(exp) {
   return exp?.experiment_id || exp?.id || '';
 }
 
 export default function ExperimentRunnerPanel({
+  activeRunId = '',
   activeReportPath,
   availableReports = [],
   rankedPapers = [],
+  backend = 'kaggle',
   model = '',
   customModel = '',
-  onModelChange,
-  onCustomModelChange,
+  reasoningEffort = '',
   kaggleToken = '',
-  onKaggleTokenChange,
+  onActivityChange,
 }) {
+  const bundleDir = activeRunId ? `experiments/runs/${activeRunId}` : 'experiments/runner_bundle';
+
   const [reportPath, setReportPath] = useState(activeReportPath || '');
   const [loadingExps, setLoadingExps] = useState(false);
   const [expPayload, setExpPayload] = useState(null);
@@ -24,25 +36,31 @@ export default function ExperimentRunnerPanel({
   const [selectedExpIds, setSelectedExpIds] = useState(() => new Set());
 
   // Build & Run state
-  const [outDir, setOutDir] = useState('experiments/runner_bundle');
+  const [runMode, setRunMode] = useState('smoke'); // 'smoke' | 'real'
   const [optimizeOrder, setOptimizeOrder] = useState(true);
   const [maxParallelGpus, setMaxParallelGpus] = useState(2);
-  const [backend, setBackend] = useState('export_only');
-  const [editingKaggleKey, setEditingKaggleKey] = useState(false);
   const [building, setBuilding] = useState(false);
   const [submittingBatch, setSubmittingBatch] = useState(false);
+  const [repushing, setRepushing] = useState(false);
   const [expBatches, setExpBatches] = useState([]);
+  const [checkingBatches, setCheckingBatches] = useState(false);
   const [busyBatchId, setBusyBatchId] = useState('');
   const [buildResult, setBuildResult] = useState(null);
 
-  // Visual Repair Failed Jobs state
-  const [repairBundleDir, setRepairBundleDir] = useState('experiments/runner_bundle');
+  // Kaggle Runs for Step 5
+  const [runSessions, setRunSessions] = useState([]);
+  const [sessionStatusMap, setSessionStatusMap] = useState(() => loadKaggleStatusCache(activeRunId));
+  const [checkingSessions, setCheckingSessions] = useState(false);
+  const [importingSessionRef, setImportingSessionRef] = useState('');
+  const [highlightedBatchId, setHighlightedBatchId] = useState('');
+
+  // Fix Failed Jobs state (mirrors Step 4)
+  const [availableExpReports, setAvailableExpReports] = useState([]);
+  const [selectedExpReportPath, setSelectedExpReportPath] = useState('');
   const [bundleStatus, setBundleStatus] = useState(null);
   const [loadingBundleStatus, setLoadingBundleStatus] = useState(false);
   const [selectedFailedIds, setSelectedFailedIds] = useState(() => new Set());
-  const [repairBackend, setRepairBackend] = useState('export_only');
   const [repairing, setRepairing] = useState(false);
-  const [repairResult, setRepairResult] = useState(null);
 
   const [error, setError] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
@@ -65,17 +83,63 @@ export default function ExperimentRunnerPanel({
     }
   };
 
-  const fetchBundleStatus = async (targetDir) => {
-    const dir = (targetDir || repairBundleDir || '').trim();
+  const fetchRunSessions = async (runId = activeRunId) => {
+    if (!runId) {
+      setRunSessions([]);
+      return;
+    }
+    try {
+      const res = await api.getRunKaggleSessions(runId);
+      const list = Array.isArray(res?.sessions)
+        ? res.sessions.filter((s) => s?.kind === 'experiment_bundle')
+        : [];
+      setRunSessions(list);
+    } catch {
+      // keep quiet on background session lookup
+    }
+  };
+
+  const fetchExperimentBatches = async (targetDir = bundleDir) => {
+    const clean = (targetDir || '').trim();
+    if (!clean) return;
+    try {
+      const res = await api.listExperimentBatches(clean);
+      setExpBatches(Array.isArray(res?.batches) ? res.batches : []);
+    } catch {
+      // keep quiet if no experiment batches yet
+    }
+  };
+
+  const fetchBundleStatus = async (
+    targetDir = bundleDir,
+    { quiet = false, reportPath: targetReportPath = selectedExpReportPath } = {}
+  ) => {
+    const dir = (targetDir || '').trim();
     if (!dir) return;
     setLoadingBundleStatus(true);
     try {
-      const data = await api.getExperimentBundleStatus(dir);
+      const data = await api.getExperimentBundleStatus(
+        dir,
+        activeRunId || undefined,
+        targetReportPath || undefined
+      );
+      const reports = Array.isArray(data?.available_reports) ? data.available_reports : [];
+      setAvailableExpReports(reports);
+      const stillExists =
+        Boolean(targetReportPath) && reports.some((r) => r.report_path === targetReportPath);
+      if (!targetReportPath || !stillExists) {
+        if (targetReportPath && !stillExists) setSelectedExpReportPath('');
+        setBundleStatus(null);
+        setSelectedFailedIds(new Set());
+        return;
+      }
       setBundleStatus(data);
       const failed = Array.isArray(data?.failed_jobs) ? data.failed_jobs : [];
       setSelectedFailedIds(new Set(failed.map((j) => j.experiment_id).filter(Boolean)));
     } catch (err) {
-      setError(`Failed to load bundle status: ${err.message}`);
+      if (!quiet) {
+        setError(`Failed to load run results: ${err.message}`);
+      }
     } finally {
       setLoadingBundleStatus(false);
     }
@@ -87,6 +151,16 @@ export default function ExperimentRunnerPanel({
       loadExperiments(activeReportPath);
     }
   }, [activeReportPath]);
+
+  useEffect(() => {
+    setSessionStatusMap(loadKaggleStatusCache(activeRunId));
+    setSelectedExpReportPath('');
+    setBundleStatus(null);
+    setSelectedFailedIds(new Set());
+    fetchRunSessions(activeRunId);
+    fetchExperimentBatches(bundleDir);
+    fetchBundleStatus(bundleDir, { quiet: true, reportPath: '' });
+  }, [activeRunId, bundleDir]);
 
   const toggleExp = (id) => {
     setSelectedExpIds((prev) => {
@@ -117,20 +191,42 @@ export default function ExperimentRunnerPanel({
     });
   };
 
-  const fetchExperimentBatches = async (targetDir = outDir) => {
-    const clean = (targetDir || '').trim();
-    if (!clean) return;
-    try {
-      const res = await api.listExperimentBatches(clean);
-      setExpBatches(Array.isArray(res?.batches) ? res.batches : []);
-    } catch {
-      // keep quiet if no experiment batches yet
-    }
+  const getSessionStatus = (item) => {
+    const itemRef = item.ref || `${item.user}/${item.slug}`;
+    return sessionStatusMap[itemRef] || item.status || (item.imported ? 'completed' : 'queued');
   };
 
-  useEffect(() => {
-    fetchExperimentBatches(outDir);
-  }, [outDir]);
+  const shortBatchId = (id) => {
+    const s = String(id || '');
+    return s.length <= 20 ? s : `${s.slice(0, 14)}…${s.slice(-4)}`;
+  };
+
+  const formatSessionSource = (item) => {
+    if (item.source_batch_id) {
+      const kindTag = item.source_kind === 'experiment_repair' ? 'fix' : 'build';
+      const parts = [shortBatchId(item.source_batch_id), kindTag];
+      if (item.source_model) parts.push(item.source_model);
+      return parts.join(' · ');
+    }
+    if (item.source_kind === 'build_now') {
+      return item.source_model ? `Build Now · ${item.source_model}` : 'Build Now';
+    }
+    if (item.source_kind === 'fix_now') {
+      return item.source_model ? `Fix Now · ${item.source_model}` : 'Fix Now';
+    }
+    if (item.source_kind === 'repush') {
+      return 'Re-run Last';
+    }
+    return '';
+  };
+
+  const kaggleRunsByBatchId = runSessions.reduce((acc, s) => {
+    if (s.source_batch_id) {
+      if (!acc[s.source_batch_id]) acc[s.source_batch_id] = [];
+      acc[s.source_batch_id].push(s);
+    }
+    return acc;
+  }, {});
 
   const handleBuild = async (e) => {
     e.preventDefault();
@@ -148,22 +244,34 @@ export default function ExperimentRunnerPanel({
       const payload = {
         report_path: reportPath.trim(),
         experiment_ids: chosenIds,
-        out_dir: outDir.trim(),
+        out_dir: bundleDir,
         optimize_order: optimizeOrder,
         max_parallel_gpus: Number(maxParallelGpus),
+        run_mode: runMode,
         backend,
+        wait: backend === 'kaggle' ? false : true,
       };
+      if (activeRunId) payload.run_id = activeRunId;
       const resolvedModel = resolveModelValue(model, customModel);
-      if (resolvedModel) payload.model = resolvedModel;
+      if (resolvedModel) {
+        payload.model = resolvedModel;
+        if (reasoningEffort && supportsReasoningEffort(resolvedModel)) {
+          payload.reasoning_effort = reasoningEffort;
+        }
+      }
       if (backend === 'kaggle' && kaggleToken && kaggleToken.trim()) {
         payload.kaggle_token = kaggleToken.trim();
       }
       const res = await api.buildExperiments(payload);
       setBuildResult(res);
-      setStatusMsg(`Built ${chosenIds.length} experiment${chosenIds.length === 1 ? '' : 's'}.`);
-      const nextDir = outDir.trim();
-      setRepairBundleDir(nextDir);
-      await fetchBundleStatus(nextDir);
+      setStatusMsg(
+        `Built ${chosenIds.length} experiment${chosenIds.length === 1 ? '' : 's'}${
+          res?.run ? ` and submitted to ${backend}.` : '.'
+        }`
+      );
+      if (activeRunId) await fetchRunSessions(activeRunId);
+      await fetchBundleStatus(bundleDir, { quiet: true, reportPath: selectedExpReportPath });
+      if (onActivityChange) onActivityChange();
     } catch (err) {
       setError(`Build failed: ${err.message}`);
     } finally {
@@ -187,13 +295,20 @@ export default function ExperimentRunnerPanel({
       const payload = {
         report_path: reportPath.trim(),
         experiment_ids: ids,
-        out_dir: outDir.trim(),
+        out_dir: bundleDir,
         optimize_order: optimizeOrder,
         max_parallel_gpus: Number(maxParallelGpus) || 2,
+        run_mode: runMode,
         backend,
       };
+      if (activeRunId) payload.run_id = activeRunId;
       const resolvedModel = resolveModelValue(model, customModel);
-      if (resolvedModel) payload.model = resolvedModel;
+      if (resolvedModel) {
+        payload.model = resolvedModel;
+        if (reasoningEffort && supportsReasoningEffort(resolvedModel)) {
+          payload.reasoning_effort = reasoningEffort;
+        }
+      }
       const res = await api.buildExperimentsBatch(payload);
       const batch = res?.batch;
       setStatusMsg(
@@ -201,11 +316,197 @@ export default function ExperimentRunnerPanel({
           batch?.script_count ?? ids.length
         } experiment(s).`
       );
-      await fetchExperimentBatches(outDir.trim());
+      await fetchExperimentBatches(bundleDir);
+      if (onActivityChange) onActivityChange();
     } catch (err) {
-      setError(`Batch build submit failed: ${err.message}`);
+      setError(`Batch build failed: ${err.message}`);
     } finally {
       setSubmittingBatch(false);
+    }
+  };
+
+  const handleRepushLastBundle = async () => {
+    setError('');
+    setStatusMsg('');
+    setRepushing(true);
+    try {
+      const payload = { bundle_dir: bundleDir };
+      if (activeRunId) payload.run_id = activeRunId;
+      if (kaggleToken && kaggleToken.trim()) payload.kaggle_token = kaggleToken.trim();
+      const res = await api.repushExperimentBundle(payload);
+      setStatusMsg(`Re-ran saved experiments on Kaggle (${res.source || 'submitted'}).`);
+      if (activeRunId) await fetchRunSessions(activeRunId);
+      if (onActivityChange) onActivityChange();
+    } catch (err) {
+      setError(`Re-run failed: ${err.message}`);
+    } finally {
+      setRepushing(false);
+    }
+  };
+
+  const handleCheckAllExpBatches = async () => {
+    const active = expBatches.filter((j) => isActiveJobStatus(j.status));
+    if (active.length === 0) return;
+    setError('');
+    setStatusMsg('');
+    setCheckingBatches(true);
+    try {
+      await Promise.allSettled(
+        active.map((j) => api.checkExperimentBatch(j.batch_id, bundleDir))
+      );
+      setStatusMsg(`Checked ${active.length} active batch job${active.length === 1 ? '' : 's'}.`);
+      await fetchExperimentBatches(bundleDir);
+      if (onActivityChange) onActivityChange();
+    } catch (err) {
+      setError(`Status check failed: ${err.message}`);
+    } finally {
+      setCheckingBatches(false);
+    }
+  };
+
+  const handleImportExpBatch = async (batchId) => {
+    if (!batchId) return;
+    setError('');
+    setStatusMsg('');
+    setBusyBatchId(batchId);
+    try {
+      const payload = {
+        bundle_dir: bundleDir,
+        backend,
+        run_after_import: backend !== 'export_only',
+        wait: backend === 'kaggle' ? false : true,
+      };
+      if (activeRunId) payload.run_id = activeRunId;
+      if (backend === 'kaggle' && kaggleToken && kaggleToken.trim()) {
+        payload.kaggle_token = kaggleToken.trim();
+      }
+      const res = await api.importExperimentBatch(batchId, payload);
+      setBuildResult(res);
+      const count = Array.isArray(res?.jobs) ? res.jobs.length : 0;
+      setStatusMsg(
+        `Imported ${count} script${count === 1 ? '' : 's'}${
+          res?.run ? ` and submitted to ${backend}.` : '.'
+        }`
+      );
+      await fetchExperimentBatches(bundleDir);
+      if (activeRunId) await fetchRunSessions(activeRunId);
+      await fetchBundleStatus(bundleDir, { quiet: true, reportPath: selectedExpReportPath });
+      if (onActivityChange) onActivityChange();
+    } catch (err) {
+      setError(`Batch import failed: ${err.message}`);
+    } finally {
+      setBusyBatchId('');
+    }
+  };
+
+  const handleDeleteExpBatch = async (batchId) => {
+    if (!batchId) return;
+    setError('');
+    setStatusMsg('');
+    setBusyBatchId(batchId);
+    try {
+      await api.deleteExperimentBatch(batchId, bundleDir, activeRunId || undefined);
+      await fetchExperimentBatches(bundleDir);
+      if (onActivityChange) onActivityChange();
+    } catch (err) {
+      setError(`Delete failed: ${err.message}`);
+    } finally {
+      setBusyBatchId('');
+    }
+  };
+
+  const handleCheckAllSessions = async () => {
+    const active = runSessions.filter((item) => isActiveJobStatus(getSessionStatus(item)));
+    if (active.length === 0) return;
+    setError('');
+    setCheckingSessions(true);
+    try {
+      const results = await Promise.allSettled(
+        active.map(async (item) => {
+          const itemRef = item.ref || `${item.user}/${item.slug}`;
+          const res = await api.getKaggleSession(item.user, item.slug, kaggleToken, activeRunId);
+          return [itemRef, extractStatusString(res, 'queued')];
+        })
+      );
+      const updates = {};
+      results.forEach((r) => {
+        if (r.status === 'fulfilled') {
+          updates[r.value[0]] = r.value[1];
+        }
+      });
+      if (Object.keys(updates).length > 0) {
+        saveKaggleStatusCache(activeRunId, updates);
+        setSessionStatusMap((prev) => ({ ...prev, ...updates }));
+        if (onActivityChange) onActivityChange();
+      }
+    } catch (err) {
+      setError(`Kaggle check failed: ${err.message}`);
+    } finally {
+      setCheckingSessions(false);
+    }
+  };
+
+  const handleImportSession = async (user, slug) => {
+    if (!activeRunId) {
+      setError('Select a session before importing results.');
+      return;
+    }
+    const ref = `${user}/${slug}`;
+    setError('');
+    setStatusMsg('');
+    setImportingSessionRef(ref);
+    try {
+      const res = await api.importExperimentKaggleSession(user, slug, {
+        run_id: activeRunId,
+        token: kaggleToken && kaggleToken.trim() ? kaggleToken.trim() : undefined,
+      });
+      const total = res?.total_jobs ?? 0;
+      const failedCount = res?.failed_count ?? 0;
+      setStatusMsg(
+        `Imported ${total} experiment result${total === 1 ? '' : 's'}${
+          failedCount > 0 ? ` (${failedCount} failed)` : ''
+        }.`
+      );
+      await fetchRunSessions(activeRunId);
+      await fetchBundleStatus(bundleDir, { quiet: true, reportPath: selectedExpReportPath });
+      if (onActivityChange) onActivityChange();
+    } catch (err) {
+      setError(`Import failed: ${err.message}`);
+    } finally {
+      setImportingSessionRef('');
+    }
+  };
+
+  const handleDeleteSession = async (item) => {
+    if (!activeRunId || !item?.user || !item?.slug) return;
+    const itemRef = item.ref || `${item.user}/${item.slug}`;
+    setError('');
+    setStatusMsg('');
+    setImportingSessionRef(itemRef);
+    try {
+      await api.deleteRunKaggleSession(activeRunId, item.user, item.slug);
+      removeKaggleStatusCache(activeRunId, itemRef);
+      setSessionStatusMap((prev) => {
+        const next = { ...prev };
+        delete next[itemRef];
+        return next;
+      });
+      await fetchRunSessions(activeRunId);
+      const deletedSelected =
+        Boolean(selectedExpReportPath) &&
+        selectedExpReportPath.includes(`/${item.slug}/`);
+      const nextReportPath = deletedSelected ? '' : selectedExpReportPath;
+      if (deletedSelected) {
+        setSelectedExpReportPath('');
+        setBundleStatus(null);
+        setSelectedFailedIds(new Set());
+      }
+      await fetchBundleStatus(bundleDir, { quiet: true, reportPath: nextReportPath });
+      if (onActivityChange) onActivityChange();
+    } catch (err) {
+      setError(`Delete failed: ${err.message}`);
+    } finally {
+      setImportingSessionRef('');
     }
   };
 
@@ -221,73 +522,33 @@ export default function ExperimentRunnerPanel({
     setSubmittingBatch(true);
     try {
       const payload = {
-        bundle_dir: repairBundleDir.trim(),
-        report_path: bundleStatus?.report_path || `${repairBundleDir.trim().replace(/\/+$/, '')}/experiments_report.json`,
+        bundle_dir: bundleDir,
+        report_path: selectedExpReportPath || bundleStatus?.report_path || `${bundleDir}/experiments_report.json`,
         experiment_ids: ids,
         only_failed: true,
-        backend: repairBackend,
+        backend,
       };
+      if (activeRunId) payload.run_id = activeRunId;
       const resolvedModel = resolveModelValue(model, customModel);
-      if (resolvedModel) payload.model = resolvedModel;
+      if (resolvedModel) {
+        payload.model = resolvedModel;
+        if (reasoningEffort && supportsReasoningEffort(resolvedModel)) {
+          payload.reasoning_effort = reasoningEffort;
+        }
+      }
       const res = await api.repairExperimentsBatch(payload);
       const batch = res?.batch;
       setStatusMsg(
-        `Submitted ${batch?.provider || 'batch'} repair job (${batch?.batch_id || ''}) for ${
+        `Submitted ${batch?.provider || 'batch'} fix job (${batch?.batch_id || ''}) for ${
           batch?.script_count ?? ids.length
         } job(s).`
       );
-      await fetchExperimentBatches(repairBundleDir.trim());
+      await fetchExperimentBatches(bundleDir);
+      if (onActivityChange) onActivityChange();
     } catch (err) {
-      setError(`Batch repair submit failed: ${err.message}`);
+      setError(`Batch fix failed: ${err.message}`);
     } finally {
       setSubmittingBatch(false);
-    }
-  };
-
-  const handleCheckExpBatch = async (batchId) => {
-    if (!batchId) return;
-    setError('');
-    setStatusMsg('');
-    setBusyBatchId(batchId);
-    try {
-      const res = await api.checkExperimentBatch(batchId, outDir.trim());
-      setStatusMsg(`Experiment batch ${batchId}: ${res?.batch?.status || 'unknown'}`);
-      await fetchExperimentBatches(outDir.trim());
-    } catch (err) {
-      setError(`Batch status check failed: ${err.message}`);
-    } finally {
-      setBusyBatchId('');
-    }
-  };
-
-  const handleImportExpBatch = async (batchId) => {
-    if (!batchId) return;
-    setError('');
-    setStatusMsg('');
-    setBusyBatchId(batchId);
-    try {
-      const payload = {
-        bundle_dir: outDir.trim(),
-        backend,
-        run_after_import: backend !== 'export_only',
-      };
-      if (backend === 'kaggle' && kaggleToken && kaggleToken.trim()) {
-        payload.kaggle_token = kaggleToken.trim();
-      }
-      const res = await api.importExperimentBatch(batchId, payload);
-      setBuildResult(res);
-      const count = Array.isArray(res?.jobs) ? res.jobs.length : 0;
-      setStatusMsg(
-        `Imported ${count} experiment script${count === 1 ? '' : 's'}${
-          res?.run ? ` and ran on ${backend}.` : '.'
-        }`
-      );
-      await fetchExperimentBatches(outDir.trim());
-      await fetchBundleStatus(outDir.trim());
-    } catch (err) {
-      setError(`Batch import failed: ${err.message}`);
-    } finally {
-      setBusyBatchId('');
     }
   };
 
@@ -303,21 +564,29 @@ export default function ExperimentRunnerPanel({
     setRepairing(true);
     try {
       const payload = {
-        bundle_dir: repairBundleDir.trim(),
-        report_path: bundleStatus?.report_path || `${repairBundleDir.trim().replace(/\/+$/, '')}/experiments_report.json`,
+        bundle_dir: bundleDir,
+        report_path: selectedExpReportPath || bundleStatus?.report_path || `${bundleDir}/experiments_report.json`,
         experiment_ids: ids,
         only_failed: true,
-        backend: repairBackend,
+        backend,
+        wait: backend === 'kaggle' ? false : true,
       };
+      if (activeRunId) payload.run_id = activeRunId;
       const resolvedModel = resolveModelValue(model, customModel);
-      if (resolvedModel) payload.model = resolvedModel;
-      if (repairBackend === 'kaggle' && kaggleToken && kaggleToken.trim()) {
+      if (resolvedModel) {
+        payload.model = resolvedModel;
+        if (reasoningEffort && supportsReasoningEffort(resolvedModel)) {
+          payload.reasoning_effort = reasoningEffort;
+        }
+      }
+      if (backend === 'kaggle' && kaggleToken && kaggleToken.trim()) {
         payload.kaggle_token = kaggleToken.trim();
       }
-      const res = await api.repairExperiments(payload);
-      setRepairResult(res);
-      setStatusMsg(`Fixed & re-ran ${ids.length} job${ids.length === 1 ? '' : 's'}.`);
-      await fetchBundleStatus(repairBundleDir.trim());
+      await api.repairExperiments(payload);
+      setStatusMsg(`Fixed & re-submitted ${ids.length} job${ids.length === 1 ? '' : 's'}.`);
+      if (activeRunId) await fetchRunSessions(activeRunId);
+      await fetchBundleStatus(bundleDir, { quiet: true, reportPath: selectedExpReportPath });
+      if (onActivityChange) onActivityChange();
     } catch (err) {
       setError(`Fix failed: ${err.message}`);
     } finally {
@@ -335,7 +604,7 @@ export default function ExperimentRunnerPanel({
       const shortId = (p.paper_id || '').split('/').pop();
       return shortId && file.includes(shortId);
     });
-    return match?.title ? `${match.title} (${file})` : file;
+    return match?.title || file;
   };
 
   return (
@@ -343,11 +612,8 @@ export default function ExperimentRunnerPanel({
       <div className="card">
         <div className="card-header">
           <div>
-            <div className="step-kicker mono">STEP 05</div>
+            <div className="step-kicker mono">STEP 04</div>
             <h2>Run Experiments</h2>
-            <p className="muted">
-              Pick the experiments you want to run first.
-            </p>
           </div>
         </div>
 
@@ -382,17 +648,16 @@ export default function ExperimentRunnerPanel({
         {expPayload && (
           <div className="subpanel mt-sm">
             <div className="row-between mb-sm">
-              <div>
-                <div className="cell-title">{expPayload.title || 'Paper Report'}</div>
-                <div className="mono muted-sm">{expPayload.paper_id}</div>
-              </div>
+              <div className="cell-title">{expPayload.title || 'Paper Report'}</div>
               <div className="row-actions">
                 <button
                   type="button"
                   className="btn btn-ghost btn-sm"
-                  onClick={() => setSelectedExpIds(new Set(orderedExps.map((e) => getExpId(e)).filter(Boolean)))}
+                  onClick={() =>
+                    setSelectedExpIds(new Set(orderedExps.map((e) => getExpId(e)).filter(Boolean)))
+                  }
                 >
-                  Select All
+                  All
                 </button>
                 <button
                   type="button"
@@ -415,7 +680,7 @@ export default function ExperimentRunnerPanel({
                   className="btn btn-ghost btn-sm"
                   onClick={() => setSelectedExpIds(new Set())}
                 >
-                  Clear
+                  None
                 </button>
               </div>
             </div>
@@ -476,15 +741,17 @@ export default function ExperimentRunnerPanel({
         )}
 
         <form onSubmit={handleBuildBatch} className="form-stack mt-md">
-          <div className="form-grid-4 align-end">
+          <div className="form-grid-3 align-end">
             <div className="field-group">
-              <label>Output Folder</label>
-              <input
-                type="text"
-                value={outDir}
-                onChange={(e) => setOutDir(e.target.value)}
-                required
-              />
+              <label htmlFor="exp-run-mode">Run Mode</label>
+              <select
+                id="exp-run-mode"
+                value={runMode}
+                onChange={(e) => setRunMode(e.target.value)}
+              >
+                <option value="smoke">Smoke Test (fast check)</option>
+                <option value="real">Full Run (real dataset)</option>
+              </select>
             </div>
             <div className="field-group">
               <label>GPUs</label>
@@ -496,91 +763,65 @@ export default function ExperimentRunnerPanel({
                 <option value={2}>2 GPUs</option>
               </select>
             </div>
-            <div className="field-group">
-              <label>Run On</label>
-              <select value={backend} onChange={(e) => setBackend(e.target.value)}>
-                <option value="export_only">Export Only</option>
-                <option value="local">Local</option>
-                <option value="kaggle">Kaggle 2&times;T4</option>
-              </select>
-            </div>
-            <ModelSelector
-              id="runner-model-select"
-              label="Codegen Model"
-              value={model}
-              customValue={customModel}
-              onChange={(val) => onModelChange && onModelChange(val)}
-              onCustomChange={(val) => onCustomModelChange && onCustomModelChange(val)}
-            />
-          </div>
-
-          <div className="row-between">
             <label className="checkbox-card">
               <input
                 type="checkbox"
                 checked={optimizeOrder}
                 onChange={(e) => setOptimizeOrder(e.target.checked)}
               />
-              <span>Run longest jobs first</span>
+              <span>Longest first</span>
             </label>
-
-            <div className="kaggle-inherit-note">
-              <span className="muted-sm">
-                Using Session Kaggle API Key ({kaggleToken ? 'set' : 'uses .env'})
-              </span>
-              <button
-                type="button"
-                className="link-btn"
-                onClick={() => setEditingKaggleKey((v) => !v)}
-              >
-                {editingKaggleKey ? 'Hide' : 'Edit'}
-              </button>
-            </div>
           </div>
 
-          {editingKaggleKey && (
-            <div className="subpanel">
-              <div className="field-group">
-                <label>Kaggle API Key</label>
-                <input
-                  type="password"
-                  placeholder="KGAT_... (optional, uses .env)"
-                  value={kaggleToken}
-                  onChange={(e) => onKaggleTokenChange && onKaggleTokenChange(e.target.value)}
-                />
-              </div>
-            </div>
-          )}
-
-          <div className="form-actions">
+          <div className="row-actions">
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={building || submittingBatch || selectedExpIds.size === 0}
-              title="Recommended: generate experiment scripts via OpenAI or Gemini Batch API (50% lower cost)"
+              style={{ flex: 1 }}
+              disabled={building || submittingBatch || repushing || selectedExpIds.size === 0}
             >
-              {submittingBatch ? 'Submitting Batch...' : 'Batch Build (50% off)'}
+              {submittingBatch ? 'Submitting...' : 'Batch Build'}
             </button>
             <button
               type="button"
               className="btn btn-secondary"
-              disabled={building || submittingBatch || selectedExpIds.size === 0}
+              disabled={building || submittingBatch || repushing || selectedExpIds.size === 0}
               onClick={handleBuild}
             >
-              {building ? 'Building & Running...' : 'Build & Run Now'}
+              {building ? 'Building...' : 'Build Now'}
             </button>
+            {backend === 'kaggle' && (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={building || submittingBatch || repushing}
+                onClick={handleRepushLastBundle}
+              >
+                {repushing ? 'Re-running...' : 'Re-run Last'}
+              </button>
+            )}
           </div>
         </form>
 
         {expBatches.length > 0 && (
           <div className="subpanel mt-md">
-            <div className="subpanel-title">Batch Codegen Jobs (OpenAI / Gemini)</div>
+            <div className="row-between mb-xs">
+              <div className="subpanel-title" style={{ marginBottom: 0 }}>Batch Jobs</div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={checkingBatches || !expBatches.some((j) => isActiveJobStatus(j.status))}
+                onClick={handleCheckAllExpBatches}
+              >
+                {checkingBatches ? 'Checking...' : 'Check Status'}
+              </button>
+            </div>
             <div className="table-wrap">
               <table className="data-table">
                 <thead>
                   <tr>
                     <th>Batch ID</th>
-                    <th>Type / Model</th>
+                    <th>Provider / Model</th>
                     <th>Scripts</th>
                     <th>Status</th>
                     <th>Actions</th>
@@ -589,11 +830,36 @@ export default function ExperimentRunnerPanel({
                 <tbody>
                   {expBatches.map((job) => {
                     const isBusy = busyBatchId === job.batch_id;
+                    const linkedRuns = kaggleRunsByBatchId[job.batch_id] || [];
+                    const isHighlighted = highlightedBatchId === job.batch_id;
                     return (
-                      <tr key={job.batch_id}>
-                        <td className="mono">{job.batch_id}</td>
+                      <tr
+                        key={job.batch_id}
+                        className={isHighlighted ? 'row-linked-highlight' : ''}
+                        onMouseEnter={() => setHighlightedBatchId(job.batch_id)}
+                        onMouseLeave={() => setHighlightedBatchId('')}
+                      >
+                        <td>
+                          <div className="mono" title={job.batch_id}>
+                            {shortBatchId(job.batch_id)}
+                          </div>
+                          {job.title && (
+                            <div className="muted-sm" style={{ marginTop: 2 }}>
+                              {job.title}
+                            </div>
+                          )}
+                          {linkedRuns.length > 0 && (
+                            <div className="source-link-list">
+                              {linkedRuns.map((lr) => (
+                                <span key={lr.ref} className="source-link-tag mono" title={lr.ref}>
+                                  ↳ {lr.slug || lr.ref}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </td>
                         <td className="mono">
-                          {job.kind === 'experiment_repair' ? 'repair' : 'build'} · {job.provider} · {job.model}
+                          {job.run_mode || 'real'} · {job.kind === 'experiment_repair' ? 'fix' : 'build'} · {job.provider} · {job.model}
                         </td>
                         <td>
                           {job.imported
@@ -607,19 +873,31 @@ export default function ExperimentRunnerPanel({
                           <div className="row-actions">
                             <button
                               type="button"
-                              className="btn btn-secondary btn-sm"
-                              disabled={isBusy}
-                              onClick={() => handleCheckExpBatch(job.batch_id)}
+                              className="btn btn-primary btn-sm"
+                              disabled={isBusy || checkingBatches || job.status !== 'completed'}
+                              onClick={() => handleImportExpBatch(job.batch_id)}
                             >
-                              {isBusy ? 'Checking...' : 'Check Status'}
+                              {isBusy ? 'Importing...' : 'Import & Run'}
                             </button>
                             <button
                               type="button"
-                              className="btn btn-primary btn-sm"
-                              disabled={isBusy || job.status !== 'completed'}
-                              onClick={() => handleImportExpBatch(job.batch_id)}
+                              className="btn btn-ghost btn-sm"
+                              disabled={
+                                isBusy ||
+                                checkingBatches ||
+                                isActiveJobStatus(job.status) ||
+                                linkedRuns.length > 0
+                              }
+                              title={
+                                isActiveJobStatus(job.status)
+                                  ? 'Cannot delete queued/running job'
+                                  : linkedRuns.length > 0
+                                    ? 'Delete linked Kaggle runs first'
+                                    : 'Delete batch job'
+                              }
+                              onClick={() => handleDeleteExpBatch(job.batch_id)}
                             >
-                              Import &amp; Run
+                              Delete
                             </button>
                           </div>
                         </td>
@@ -632,7 +910,96 @@ export default function ExperimentRunnerPanel({
           </div>
         )}
 
-        {buildResult && (
+        {runSessions.length > 0 && (
+          <div className="subpanel mt-md">
+            <div className="row-between mb-xs">
+              <div className="subpanel-title" style={{ marginBottom: 0 }}>Kaggle Runs</div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={
+                  checkingSessions ||
+                  Boolean(importingSessionRef) ||
+                  !runSessions.some((item) => isActiveJobStatus(getSessionStatus(item)))
+                }
+                onClick={handleCheckAllSessions}
+              >
+                {checkingSessions ? 'Checking...' : 'Check Status'}
+              </button>
+            </div>
+            <div className="panel-stack" style={{ gap: 8 }}>
+              {runSessions.map((item) => {
+                const itemRef = item.ref || `${item.user}/${item.slug}`;
+                const isImportingThis = importingSessionRef === itemRef;
+                const statusVal = getSessionStatus(item);
+                const sourceLabel = formatSessionSource(item);
+                const isHighlighted =
+                  Boolean(item.source_batch_id) && highlightedBatchId === item.source_batch_id;
+                return (
+                  <div
+                    key={itemRef}
+                    className={`kaggle-run-row row-between${isHighlighted ? ' row-linked-highlight' : ''}`}
+                    onMouseEnter={() => {
+                      if (item.source_batch_id) setHighlightedBatchId(item.source_batch_id);
+                    }}
+                    onMouseLeave={() => setHighlightedBatchId('')}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div className="row-actions" style={{ alignItems: 'center' }}>
+                        <span className="mono">{itemRef}</span>
+                        {item.run_mode && (
+                          <StatusPill
+                            status={item.run_mode === 'real' ? 'ok' : 'partial'}
+                            label={item.run_mode === 'real' ? 'Full' : 'Smoke'}
+                          />
+                        )}
+                        <StatusPill status={statusVal} />
+                        {item.imported && <StatusPill status="ok" label="imported" />}
+                      </div>
+                      {sourceLabel && (
+                        <div className="source-link-tag mono" title={item.source_batch_id || sourceLabel}>
+                          ← {sourceLabel}
+                        </div>
+                      )}
+                    </div>
+                    <div className="row-actions">
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-secondary"
+                        disabled={!activeRunId || checkingSessions || Boolean(importingSessionRef)}
+                        onClick={() => handleImportSession(item.user, item.slug)}
+                      >
+                        {isImportingThis ? 'Importing...' : 'Import Results'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        disabled={
+                          !activeRunId ||
+                          checkingSessions ||
+                          Boolean(importingSessionRef) ||
+                          isActiveJobStatus(statusVal)
+                        }
+                        title={
+                          isActiveJobStatus(statusVal)
+                            ? 'Cannot delete queued/running run'
+                            : 'Delete Kaggle run'
+                        }
+                        onClick={() => handleDeleteSession(item)}
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {buildResult &&
+          ((Array.isArray(buildResult.assumptions) && buildResult.assumptions.length > 0) ||
+            (Array.isArray(buildResult.risks) && buildResult.risks.length > 0)) && (
           <div className="subpanel mt-md">
             <div className="subpanel-title">Build Summary</div>
             {Array.isArray(buildResult.assumptions) && buildResult.assumptions.length > 0 && (
@@ -655,152 +1022,285 @@ export default function ExperimentRunnerPanel({
                 </ul>
               </div>
             )}
-            <JsonPreview title="Full Build Response" data={buildResult} />
           </div>
         )}
       </div>
 
-      {/* Fix Failed Jobs Panel */}
+      {/* Run Results & Fix Failed Jobs Panel */}
       <div className="card">
         <div className="card-header">
-          <div>
-            <h3>Fix Failed Jobs</h3>
-            <p className="muted">
-              Select failed jobs to automatically fix and re-run.
-            </p>
-          </div>
+          <h3>Run Results &amp; Fix Failed Jobs</h3>
           <button
             type="button"
             className="btn btn-secondary btn-sm"
-            disabled={loadingBundleStatus || !repairBundleDir.trim()}
-            onClick={() => fetchBundleStatus(repairBundleDir)}
+            disabled={loadingBundleStatus}
+            onClick={() => fetchBundleStatus(bundleDir, { reportPath: selectedExpReportPath })}
           >
             {loadingBundleStatus ? 'Refreshing...' : 'Refresh'}
           </button>
         </div>
 
-        <div className="parse-bar">
-          <input
-            type="text"
-            placeholder="Output folder (e.g. experiments/runner_bundle)"
-            value={repairBundleDir}
-            onChange={(e) => setRepairBundleDir(e.target.value)}
-          />
-          <button
-            type="button"
-            className="btn btn-ghost"
-            disabled={loadingBundleStatus || !repairBundleDir.trim()}
-            onClick={() => fetchBundleStatus(repairBundleDir)}
+        <div className="field-group mb-sm">
+          <label htmlFor="failed-exp-run-select">Completed Experiment Run</label>
+          <select
+            id="failed-exp-run-select"
+            value={selectedExpReportPath}
+            disabled={loadingBundleStatus}
+            onChange={(e) => {
+              const nextPath = e.target.value;
+              setSelectedExpReportPath(nextPath);
+              if (!nextPath) {
+                setBundleStatus(null);
+                setSelectedFailedIds(new Set());
+              } else {
+                fetchBundleStatus(bundleDir, { reportPath: nextPath });
+              }
+            }}
           >
-            Load
-          </button>
+            <option value="">None</option>
+            {availableExpReports.map((r) => (
+              <option key={r.report_path} value={r.report_path}>
+                {r.label}
+              </option>
+            ))}
+          </select>
         </div>
 
-        {bundleStatus && (
-          <div className="mb-sm muted-sm">
-            {bundleStatus.exists ? (
-              <span>
-                Report: <span className="mono">{bundleStatus.report_path}</span> &bull;{' '}
+        {!selectedExpReportPath ? (
+          <p className="muted">Select a completed experiment run to view errors.</p>
+        ) : (
+          <>
+            {bundleStatus?.exists && (
+              <div className="mb-sm muted-sm">
                 {allJobs.length} total job{allJobs.length === 1 ? '' : 's'},{' '}
                 <strong>{failedJobs.length} failed</strong>
-              </span>
-            ) : (
-              <span>No run results found in this folder yet.</span>
+              </div>
             )}
-          </div>
-        )}
 
-        {failedJobs.length > 0 && (
-          <form onSubmit={handleRepairBatch} className="form-stack">
-            <div className="row-between">
-              <span className="muted-sm">
-                {selectedFailedIds.size} of {failedJobs.length} failed job{failedJobs.length === 1 ? '' : 's'} selected
-              </span>
-              <div className="row-actions">
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() =>
-                    setSelectedFailedIds(new Set(failedJobs.map((j) => j.experiment_id).filter(Boolean)))
-                  }
-                >
-                  Select All
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() => setSelectedFailedIds(new Set())}
-                >
-                  Clear
-                </button>
-              </div>
-            </div>
+            {allJobs.length > 0 && (
+              <>
+                <div className="table-wrap mb-sm">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Experiment</th>
+                        <th>Mode</th>
+                        <th>Dataset</th>
+                        <th>Readiness</th>
+                        <th>Time</th>
+                        <th>Status</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {allJobs.map((job, idx) => {
+                        const res = job.result && typeof job.result === 'object' ? job.result : {};
+                        const rr =
+                          res.readiness_report && typeof res.readiness_report === 'object'
+                            ? res.readiness_report
+                            : null;
+                        const execMode =
+                          res.execution_mode ||
+                          (res.metrics?.proxy_mode || res.metrics?.dataset_source === 'synthetic'
+                            ? 'synthetic'
+                            : 'unknown');
+                        const dataset =
+                          res.dataset_used || res.metrics?.dataset_source || '—';
+                        const modeStatus =
+                          execMode === 'real' ? 'ok' : execMode === 'unknown' ? 'unknown' : 'partial';
+                        const readyState =
+                          job.status !== 'ok'
+                            ? 'blocked'
+                            : rr?.ready_for_full_run || 'unknown';
+                        const readyPillStatus =
+                          readyState === 'ready'
+                            ? 'ok'
+                            : readyState === 'needs_action'
+                              ? 'partial'
+                              : readyState === 'blocked'
+                                ? 'error'
+                                : 'unknown';
+                        const readyLabel =
+                          readyState === 'ready'
+                            ? 'Ready'
+                            : readyState === 'needs_action'
+                              ? 'Needs Action'
+                              : readyState === 'blocked'
+                                ? 'Blocked'
+                                : '—';
+                        return (
+                          <tr key={job.experiment_id || idx}>
+                            <td className="mono">{job.experiment_id || job.script}</td>
+                            <td>
+                              <StatusPill status={modeStatus} label={execMode} />
+                            </td>
+                            <td className="mono">{dataset}</td>
+                            <td>
+                              <StatusPill status={readyPillStatus} label={readyLabel} />
+                            </td>
+                            <td className="mono">
+                              {typeof job.elapsed_sec === 'number' ? `${job.elapsed_sec.toFixed(1)}s` : '—'}
+                            </td>
+                            <td>
+                              <StatusPill status={job.status || 'unknown'} />
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
 
-            <div className="failed-jobs-list">
-              {failedJobs.map((job, idx) => {
-                const expId = job.experiment_id || `job-${idx}`;
-                const checked = selectedFailedIds.has(expId);
-                const snippet = job.error || job.stderr_tail || 'No error output captured.';
-                return (
-                  <label key={expId} className={`failed-job-card ${checked ? 'selected' : ''}`}>
-                    <div className="failed-job-head">
-                      <div className="row-actions">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => toggleFailedJob(expId)}
-                        />
-                        <span className="mono cell-title">{expId}</span>
-                      </div>
-                      <StatusPill status={job.status || 'error'} />
+                {allJobs.some((j) => j.result?.readiness_report) && (
+                  <div className="subpanel mb-sm">
+                    <div className="subpanel-title">Smoke Readiness &amp; Recommended Actions</div>
+                    <div className="panel-stack" style={{ gap: 10 }}>
+                      {allJobs.map((job, idx) => {
+                        const rr = job.result?.readiness_report;
+                        if (!rr || typeof rr !== 'object' || job.status !== 'ok') return null;
+                        const checks = rr.checks || {};
+                        const actions = Array.isArray(rr.recommended_actions)
+                          ? rr.recommended_actions
+                          : [];
+                        const pillFor = (st) => {
+                          const s = String(st || '').toLowerCase();
+                          if (['ok', 'ok_official', 'fits', 'not_required'].includes(s)) return 'ok';
+                          if (['tight', 'fallback_synthetic', 'fallback_proxy'].includes(s)) return 'partial';
+                          return 'error';
+                        };
+                        const detailEntries = [
+                          ['Data', checks.data?.detail],
+                          ['Weights', checks.weights?.detail],
+                          ['Code', checks.code?.detail],
+                          ['Compute', checks.compute?.detail],
+                        ].filter(([, detail]) => Boolean(detail) && detail !== 'Not yet checked.');
+                        return (
+                          <div key={job.experiment_id || idx} className="failed-job-card">
+                            <div className="failed-job-head">
+                              <span className="mono cell-title">{job.experiment_id || job.script}</span>
+                              <div className="row-actions" style={{ flexWrap: 'wrap' }}>
+                                {checks.data?.status && (
+                                  <StatusPill status={pillFor(checks.data.status)} label={`Data: ${checks.data.status}`} />
+                                )}
+                                {checks.weights?.status && (
+                                  <StatusPill status={pillFor(checks.weights.status)} label={`Weights: ${checks.weights.status}`} />
+                                )}
+                                {checks.code?.status && (
+                                  <StatusPill status={pillFor(checks.code.status)} label={`Code: ${checks.code.status}`} />
+                                )}
+                                {checks.compute?.status && (
+                                  <StatusPill
+                                    status={pillFor(checks.compute.status)}
+                                    label={`Compute: ${checks.compute.status}${
+                                      checks.compute.estimated_full_hours != null
+                                        ? ` (~${checks.compute.estimated_full_hours}h)`
+                                        : ''
+                                    }`}
+                                  />
+                                )}
+                              </div>
+                            </div>
+                            {detailEntries.length > 0 && (
+                              <ul className="plain-list mt-xs muted-sm">
+                                {detailEntries.map(([label, detail]) => (
+                                  <li key={label}>
+                                    <strong>{label}:</strong> {String(detail).slice(0, 260)}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                            {actions.length > 0 && (
+                              <ul className="plain-list mt-xs">
+                                {actions.map((act, ai) => (
+                                  <li key={ai}>{act}</li>
+                                ))}
+                              </ul>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
-                    <pre className="failed-job-snippet">{snippet}</pre>
-                  </label>
-                );
-              })}
-            </div>
+                  </div>
+                )}
+              </>
+            )}
 
-            <div className="form-grid-3 align-end">
-              <div className="field-group">
-                <label>Run On</label>
-                <select value={repairBackend} onChange={(e) => setRepairBackend(e.target.value)}>
-                  <option value="export_only">Export Only</option>
-                  <option value="local">Local</option>
-                  <option value="kaggle">Kaggle 2&times;T4</option>
-                </select>
-              </div>
-              <ModelSelector
-                id="repair-model-select"
-                label="Codegen Model"
-                value={model}
-                customValue={customModel}
-                onChange={(val) => onModelChange && onModelChange(val)}
-                onCustomChange={(val) => onCustomModelChange && onCustomModelChange(val)}
-              />
-              <div className="row-actions">
-                <button
-                  type="submit"
-                  className="btn btn-primary"
-                  style={{ flex: 1 }}
-                  disabled={repairing || submittingBatch || selectedFailedIds.size === 0}
-                  title="Recommended: repair selected jobs via OpenAI or Gemini Batch API (50% lower cost)"
-                >
-                  {submittingBatch ? 'Submitting...' : 'Batch Fix (50% off)'}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  disabled={repairing || submittingBatch || selectedFailedIds.size === 0}
-                  onClick={handleRepairSelected}
-                >
-                  {repairing ? 'Fixing...' : 'Fix Now'}
-                </button>
-              </div>
-            </div>
-          </form>
+            {failedJobs.length === 0 ? (
+              <p className="muted">No failed jobs in this run.</p>
+            ) : (
+              <form onSubmit={handleRepairBatch} className="form-stack">
+                <div className="row-between">
+                  <span className="muted-sm">
+                    {selectedFailedIds.size} of {failedJobs.length} failed job
+                    {failedJobs.length === 1 ? '' : 's'} selected
+                  </span>
+                  <div className="row-actions">
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() =>
+                        setSelectedFailedIds(
+                          new Set(failedJobs.map((j) => j.experiment_id).filter(Boolean))
+                        )
+                      }
+                    >
+                      Select All
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => setSelectedFailedIds(new Set())}
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+
+                <div className="failed-jobs-list">
+                  {failedJobs.map((job, idx) => {
+                    const expId = job.experiment_id || `job-${idx}`;
+                    const checked = selectedFailedIds.has(expId);
+                    const snippet = job.error || job.stderr_tail || 'No error output captured.';
+                    return (
+                      <label key={expId} className={`failed-job-card ${checked ? 'selected' : ''}`}>
+                        <div className="failed-job-head">
+                          <div className="row-actions">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleFailedJob(expId)}
+                            />
+                            <span className="mono cell-title">{expId}</span>
+                            {job.script && <span className="muted-sm mono">{job.script}</span>}
+                          </div>
+                          <StatusPill status={job.status || 'error'} />
+                        </div>
+                        <pre className="failed-job-snippet">{snippet}</pre>
+                      </label>
+                    );
+                  })}
+                </div>
+
+                <div className="form-actions">
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={repairing || submittingBatch || selectedFailedIds.size === 0}
+                  >
+                    {submittingBatch ? 'Submitting...' : 'Batch Fix'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={repairing || submittingBatch || selectedFailedIds.size === 0}
+                    onClick={handleRepairSelected}
+                  >
+                    {repairing ? 'Fixing...' : 'Fix Now'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </>
         )}
-
-        <JsonPreview title="Repair Result" data={repairResult} />
       </div>
     </div>
   );

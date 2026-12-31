@@ -77,9 +77,6 @@ export default function RerankPanel({
             <h2>
               Ranked Papers: <span className="mono">{activeRunId}</span>
             </h2>
-            <p className="muted">
-              Papers ranked by GPU fit, code access, and runnable setups.
-            </p>
           </div>
           <button
             type="button"
@@ -116,11 +113,24 @@ export default function RerankPanel({
                   const isExpanded = expandedPaperId === pid;
                   const fullReport = reportsCache[pid];
                   const paperPlan = findPlanForPaper(pid);
+                  const matchedCandidate = Array.isArray(paperPlan?.candidate_experiments)
+                    ? paperPlan.candidate_experiments.find(
+                        (c) => c.experiment_id === item.suggested_experiment_id
+                      )
+                    : null;
                   const suggestedExp =
+                    matchedCandidate?.experiment ||
                     item.suggested_experiment?.experiment ||
-                    item.suggested_experiment?.id ||
+                    item.suggested_experiment_id ||
                     (typeof item.suggested_experiment === 'string' ? item.suggested_experiment : null) ||
                     '—';
+                  const hardwareFit = item.best_hardware_fit || item.hardware_fit || 'unknown';
+                  const hasVerifiedCode = Boolean(item.has_verified_code ?? item.verified_code);
+                  const ps = item.probe_summary && typeof item.probe_summary === 'object' ? item.probe_summary : null;
+                  const estHours =
+                    ps && typeof ps.estimated_full_minutes === 'number'
+                      ? ps.estimated_full_minutes / 60
+                      : null;
 
                   return (
                     <React.Fragment key={pid}>
@@ -128,15 +138,49 @@ export default function RerankPanel({
                         <td className="mono">#{item.rank ?? idx + 1}</td>
                         <td>
                           <div className="cell-title">{item.title || pid}</div>
-                          <div className="mono muted-sm">{pid}</div>
+                          {ps && (
+                            <div className="paper-meta mt-xs">
+                              {ps.experiment && (
+                                <span className="muted-sm">Probed: {ps.experiment}</span>
+                              )}
+                              {typeof ps.peak_vram_mb_per_gpu === 'number' && (
+                                <StatusPill
+                                  status={ps.peak_vram_mb_per_gpu > 16384 ? 'error' : 'ok'}
+                                  label={`VRAM: ${(ps.peak_vram_mb_per_gpu / 1024).toFixed(2)} GB`}
+                                />
+                              )}
+                              {estHours !== null && (
+                                <StatusPill
+                                  status={estHours > 9 ? 'error' : 'ok'}
+                                  label={
+                                    estHours >= 1
+                                      ? `Time: ~${estHours.toFixed(1)}h`
+                                      : `Time: ~${Math.round(ps.estimated_full_minutes)}m`
+                                  }
+                                />
+                              )}
+                              {ps.data_access && (
+                                <StatusPill
+                                  status={ps.data_access === 'ok' ? 'ok' : 'error'}
+                                  label={`Data: ${ps.dataset_used ? `${ps.dataset_used} (${ps.data_access})` : ps.data_access}`}
+                                />
+                              )}
+                              {ps.model_fidelity && (
+                                <StatusPill
+                                  status={ps.model_fidelity === 'official' ? 'ok' : 'partial'}
+                                  label={`Model: ${ps.model_fidelity}`}
+                                />
+                              )}
+                            </div>
+                          )}
                         </td>
                         <td>
-                          <StatusPill status={item.hardware_fit || 'unknown'} />
+                          <StatusPill status={hardwareFit} />
                         </td>
                         <td>
                           <StatusPill
-                            status={item.verified_code ? 'yes' : 'no'}
-                            label={item.verified_code ? 'Verified' : 'Unverified'}
+                            status={hasVerifiedCode ? 'yes' : 'no'}
+                            label={hasVerifiedCode ? 'Verified' : 'Unverified'}
                           />
                         </td>
                         <td>

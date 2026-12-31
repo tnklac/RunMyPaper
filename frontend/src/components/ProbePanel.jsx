@@ -1,49 +1,51 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api.js';
-import { JsonPreview, ModelSelector, StatusPill, resolveModelValue } from './common.jsx';
+import {
+  StatusPill,
+  extractStatusString,
+  isActiveJobStatus,
+  loadKaggleStatusCache,
+  removeKaggleStatusCache,
+  resolveModelValue,
+  saveKaggleStatusCache,
+  supportsReasoningEffort,
+} from './common.jsx';
 
 export default function ProbePanel({
   activeRunId = '',
-  activeReportPath,
   availableReports = [],
   rankedPapers = [],
+  backend = 'kaggle',
   model = '',
   customModel = '',
-  onModelChange,
-  onCustomModelChange,
+  reasoningEffort = '',
   kaggleToken = '',
-  onKaggleTokenChange,
   onProbesImported,
+  onActivityChange,
 }) {
   const [selectedReports, setSelectedReports] = useState(() => new Set(availableReports));
-  const [backend, setBackend] = useState('kaggle');
   const [probeBudget, setProbeBudget] = useState('standard'); // 'quick' (20) | 'standard' (50)
   const [runningProbe, setRunningProbe] = useState(false);
   const [submittingBatch, setSubmittingBatch] = useState(false);
   const [probeBatches, setProbeBatches] = useState([]);
+  const [checkingBatches, setCheckingBatches] = useState(false);
   const [busyBatchId, setBusyBatchId] = useState('');
   const [repushing, setRepushing] = useState(false);
   const [probeResult, setProbeResult] = useState(null);
 
-  // Check Kaggle Sessions
-  const [sessionsOpen, setSessionsOpen] = useState(false);
+  // Kaggle Runs for current session
   const [runSessions, setRunSessions] = useState([]);
-  const [recentSessions, setRecentSessions] = useState([]);
-  const [loadingSessions, setLoadingSessions] = useState(false);
-  const [checkingKaggle, setCheckingKaggle] = useState(false);
+  const [sessionStatusMap, setSessionStatusMap] = useState(() => loadKaggleStatusCache(activeRunId));
+  const [checkingSessions, setCheckingSessions] = useState(false);
   const [importingSessionRef, setImportingSessionRef] = useState('');
-  const [kaggleSession, setKaggleSession] = useState(null);
-
-  // Advanced: Import Probe JSON
-  const [probeJsonPath, setProbeJsonPath] = useState('');
-  const [importReportPath, setImportReportPath] = useState(activeReportPath || '');
-  const [importing, setImporting] = useState(false);
-  const [importResult, setImportResult] = useState(null);
+  const [highlightedBatchId, setHighlightedBatchId] = useState('');
 
   const [error, setError] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
 
   // Fix Failed Probes
+  const [availableProbeReports, setAvailableProbeReports] = useState([]);
+  const [selectedProbeReportPath, setSelectedProbeReportPath] = useState('');
   const [failedProbesData, setFailedProbesData] = useState(null);
   const [loadingFailedProbes, setLoadingFailedProbes] = useState(false);
   const [selectedFailedScripts, setSelectedFailedScripts] = useState(() => new Set());
@@ -66,20 +68,32 @@ export default function ProbePanel({
     }
     try {
       const res = await api.getRunKaggleSessions(runId);
-      const list = Array.isArray(res?.sessions) ? res.sessions : [];
+      const list = Array.isArray(res?.sessions)
+        ? res.sessions.filter((s) => s?.kind !== 'experiment_bundle')
+        : [];
       setRunSessions(list);
-      if (list.length > 0) {
-        setSessionsOpen(true);
-      }
     } catch {
       // keep existing UI quiet on background session lookup
     }
   };
 
-  const fetchFailedProbes = async (runId = activeRunId, { quiet = false } = {}) => {
+  const fetchFailedProbes = async (
+    runId = activeRunId,
+    { quiet = false, reportPath = selectedProbeReportPath } = {}
+  ) => {
     setLoadingFailedProbes(true);
     try {
-      const data = await api.getFailedProbes(runId || undefined);
+      const data = await api.getFailedProbes(runId || undefined, reportPath || undefined);
+      const reports = Array.isArray(data?.available_reports) ? data.available_reports : [];
+      setAvailableProbeReports(reports);
+      const stillExists =
+        Boolean(reportPath) && reports.some((r) => r.report_path === reportPath);
+      if (!reportPath || !stillExists) {
+        if (reportPath && !stillExists) setSelectedProbeReportPath('');
+        setFailedProbesData(null);
+        setSelectedFailedScripts(new Set());
+        return;
+      }
       setFailedProbesData(data);
       const failed = Array.isArray(data?.failed_jobs) ? data.failed_jobs : [];
       setSelectedFailedScripts(new Set(failed.map((j) => j.script).filter(Boolean)));
@@ -102,18 +116,15 @@ export default function ProbePanel({
   };
 
   useEffect(() => {
-    setKaggleSession(null);
+    setSessionStatusMap(loadKaggleStatusCache(activeRunId));
+    setSelectedProbeReportPath('');
+    setFailedProbesData(null);
+    setSelectedFailedScripts(new Set());
     setRepairProbesResult(null);
     fetchRunSessions(activeRunId);
-    fetchFailedProbes(activeRunId, { quiet: true });
+    fetchFailedProbes(activeRunId, { quiet: true, reportPath: '' });
     fetchProbeBatches(activeRunId);
   }, [activeRunId]);
-
-  useEffect(() => {
-    if (activeReportPath) {
-      setImportReportPath((prev) => prev || activeReportPath);
-    }
-  }, [activeReportPath]);
 
   const toggleReport = (rp) => {
     setSelectedReports((prev) => {
@@ -124,10 +135,27 @@ export default function ProbePanel({
     });
   };
 
-  const getPaperLabel = (rp) => {
+  const getPaperMeta = (rp) => {
     const match = rankedPapers.find((p) => p.report_path === rp);
-    if (match?.title) return match.title;
-    return rp.split('/').pop();
+    if (match) return match;
+    const stem = rp.split('/').pop().replace(/\.json$/i, '');
+    return (
+      rankedPapers.find((p) => {
+        const shortPid = String(p.paper_id || '').split('/').pop();
+        return shortPid && stem.includes(shortPid);
+      }) || null
+    );
+  };
+
+  const getPaperLabel = (rp) => getPaperMeta(rp)?.title || rp.split('/').pop();
+
+  const getFailedScriptLabel = (scriptName, fallback) => {
+    if (!scriptName) return fallback;
+    const byId = rankedPapers.find((p) => {
+      const shortPid = String(p.paper_id || '').split('/').pop();
+      return shortPid && scriptName.includes(shortPid);
+    });
+    return byId?.title || scriptName;
   };
 
   const handleRunAutoProbe = async (e) => {
@@ -151,7 +179,12 @@ export default function ProbePanel({
       };
       if (activeRunId) payload.run_id = activeRunId;
       const resolvedModel = resolveModelValue(model, customModel);
-      if (resolvedModel) payload.model = resolvedModel;
+      if (resolvedModel) {
+        payload.model = resolvedModel;
+        if (reasoningEffort && supportsReasoningEffort(resolvedModel)) {
+          payload.reasoning_effort = reasoningEffort;
+        }
+      }
       if (kaggleToken && kaggleToken.trim()) {
         payload.kaggle_token = kaggleToken.trim();
       }
@@ -166,7 +199,6 @@ export default function ProbePanel({
       );
       if (activeRunId) {
         await fetchRunSessions(activeRunId);
-        setSessionsOpen(true);
       }
     } catch (err) {
       setError(`GPU test failed: ${err.message}`);
@@ -195,7 +227,12 @@ export default function ProbePanel({
       };
       if (activeRunId) payload.run_id = activeRunId;
       const resolvedModel = resolveModelValue(model, customModel);
-      if (resolvedModel) payload.model = resolvedModel;
+      if (resolvedModel) {
+        payload.model = resolvedModel;
+        if (reasoningEffort && supportsReasoningEffort(resolvedModel)) {
+          payload.reasoning_effort = reasoningEffort;
+        }
+      }
       const res = await api.runAutoProbeBatch(payload);
       const batch = res?.batch;
       setStatusMsg(
@@ -204,26 +241,31 @@ export default function ProbePanel({
         } paper(s).`
       );
       await fetchProbeBatches(activeRunId);
+      if (onActivityChange) onActivityChange();
     } catch (err) {
-      setError(`Batch codegen submit failed: ${err.message}`);
+      setError(`Batch submit failed: ${err.message}`);
     } finally {
       setSubmittingBatch(false);
     }
   };
 
-  const handleCheckProbeBatch = async (batchId) => {
-    if (!batchId) return;
+  const handleCheckAllProbeBatches = async () => {
+    const active = probeBatches.filter((j) => isActiveJobStatus(j.status));
+    if (active.length === 0) return;
     setError('');
     setStatusMsg('');
-    setBusyBatchId(batchId);
+    setCheckingBatches(true);
     try {
-      const res = await api.checkProbeBatch(batchId, activeRunId);
-      setStatusMsg(`Probe batch ${batchId}: ${res?.batch?.status || 'unknown'}`);
+      await Promise.allSettled(
+        active.map((j) => api.checkProbeBatch(j.batch_id, activeRunId))
+      );
+      setStatusMsg(`Checked ${active.length} active batch job${active.length === 1 ? '' : 's'}.`);
       await fetchProbeBatches(activeRunId);
+      if (onActivityChange) onActivityChange();
     } catch (err) {
-      setError(`Batch status check failed: ${err.message}`);
+      setError(`Status check failed: ${err.message}`);
     } finally {
-      setBusyBatchId('');
+      setCheckingBatches(false);
     }
   };
 
@@ -246,19 +288,68 @@ export default function ProbePanel({
       setProbeResult(res);
       const count = Array.isArray(res?.generated) ? res.generated.length : 0;
       setStatusMsg(
-        `Imported ${count} probe script${count === 1 ? '' : 's'}${
+        `Imported ${count} script${count === 1 ? '' : 's'}${
           res?.probe_run ? ` and submitted to ${backend}.` : '.'
         }`
       );
       await fetchProbeBatches(activeRunId);
       if (activeRunId) {
         await fetchRunSessions(activeRunId);
-        setSessionsOpen(true);
       }
+      if (onActivityChange) onActivityChange();
     } catch (err) {
       setError(`Batch import failed: ${err.message}`);
     } finally {
       setBusyBatchId('');
+    }
+  };
+
+  const handleDeleteProbeBatch = async (batchId) => {
+    if (!batchId) return;
+    setError('');
+    setStatusMsg('');
+    setBusyBatchId(batchId);
+    try {
+      await api.deleteProbeBatch(batchId, activeRunId || undefined);
+      await fetchProbeBatches(activeRunId);
+      if (onActivityChange) onActivityChange();
+    } catch (err) {
+      setError(`Delete failed: ${err.message}`);
+    } finally {
+      setBusyBatchId('');
+    }
+  };
+
+  const handleDeleteSession = async (item) => {
+    if (!activeRunId || !item?.user || !item?.slug) return;
+    const itemRef = item.ref || `${item.user}/${item.slug}`;
+    setError('');
+    setStatusMsg('');
+    setImportingSessionRef(itemRef);
+    try {
+      await api.deleteRunKaggleSession(activeRunId, item.user, item.slug);
+      removeKaggleStatusCache(activeRunId, itemRef);
+      setSessionStatusMap((prev) => {
+        const next = { ...prev };
+        delete next[itemRef];
+        return next;
+      });
+      await fetchRunSessions(activeRunId);
+      const deletedSelected =
+        Boolean(selectedProbeReportPath) &&
+        selectedProbeReportPath.includes(`/${item.slug}/`);
+      const nextReportPath = deletedSelected ? '' : selectedProbeReportPath;
+      if (deletedSelected) {
+        setSelectedProbeReportPath('');
+        setFailedProbesData(null);
+        setSelectedFailedScripts(new Set());
+      }
+      await fetchFailedProbes(activeRunId, { quiet: true, reportPath: nextReportPath });
+      if (onActivityChange) onActivityChange();
+    } catch (err) {
+      setError(`Delete failed: ${err.message}`);
+    } finally {
+      setImportingSessionRef('');
     }
   };
 
@@ -277,7 +368,7 @@ export default function ProbePanel({
         const refreshed = await api.getRunKaggleSessions(activeRunId);
         setRunSessions(Array.isArray(refreshed?.sessions) ? refreshed.sessions : []);
       }
-      setSessionsOpen(true);
+      if (onActivityChange) onActivityChange();
     } catch (err) {
       setError(`Re-run failed: ${err.message}`);
     } finally {
@@ -285,35 +376,71 @@ export default function ProbePanel({
     }
   };
 
-  const handleLoadMySessions = async (e) => {
-    if (e) e.preventDefault();
-    setError('');
-    setLoadingSessions(true);
-    setSessionsOpen(true);
-    try {
-      const res = await api.listRecentKaggleSessions(kaggleToken);
-      const list = Array.isArray(res?.sessions) ? res.sessions : [];
-      setRecentSessions(list);
-      if (list.length > 0) {
-        await handleCheckSessionItem(list[0]);
-      }
-    } catch (err) {
-      setError(`Failed to load Kaggle runs: ${err.message}`);
-    } finally {
-      setLoadingSessions(false);
-    }
+  const getSessionStatus = (item) => {
+    const itemRef = item.ref || `${item.user}/${item.slug}`;
+    return sessionStatusMap[itemRef] || item.status || (item.imported ? 'completed' : 'queued');
   };
 
-  const handleCheckSessionItem = async (item) => {
+  const shortBatchId = (id) => {
+    const s = String(id || '');
+    return s.length <= 20 ? s : `${s.slice(0, 14)}…${s.slice(-4)}`;
+  };
+
+  const formatSessionSource = (item) => {
+    if (item.source_batch_id) {
+      const kindTag = item.source_kind === 'probe_repair' ? 'fix' : 'gen';
+      const parts = [shortBatchId(item.source_batch_id), kindTag];
+      if (item.source_model) parts.push(item.source_model);
+      return parts.join(' · ');
+    }
+    if (item.source_kind === 'run_now') {
+      return item.source_model ? `Run Now · ${item.source_model}` : 'Run Now';
+    }
+    if (item.source_kind === 'fix_now') {
+      return item.source_model ? `Fix Now · ${item.source_model}` : 'Fix Now';
+    }
+    if (item.source_kind === 'repush') {
+      return 'Re-run Last';
+    }
+    return '';
+  };
+
+  const kaggleRunsByBatchId = runSessions.reduce((acc, s) => {
+    if (s.source_batch_id) {
+      if (!acc[s.source_batch_id]) acc[s.source_batch_id] = [];
+      acc[s.source_batch_id].push(s);
+    }
+    return acc;
+  }, {});
+
+  const handleCheckAllSessions = async () => {
+    const active = runSessions.filter((item) => isActiveJobStatus(getSessionStatus(item)));
+    if (active.length === 0) return;
     setError('');
-    setCheckingKaggle(true);
+    setCheckingSessions(true);
     try {
-      const res = await api.getKaggleSession(item.user, item.slug, kaggleToken);
-      setKaggleSession(res);
+      const results = await Promise.allSettled(
+        active.map(async (item) => {
+          const itemRef = item.ref || `${item.user}/${item.slug}`;
+          const res = await api.getKaggleSession(item.user, item.slug, kaggleToken, activeRunId);
+          return [itemRef, extractStatusString(res, 'queued')];
+        })
+      );
+      const updates = {};
+      results.forEach((r) => {
+        if (r.status === 'fulfilled') {
+          updates[r.value[0]] = r.value[1];
+        }
+      });
+      if (Object.keys(updates).length > 0) {
+        saveKaggleStatusCache(activeRunId, updates);
+        setSessionStatusMap((prev) => ({ ...prev, ...updates }));
+        if (onActivityChange) onActivityChange();
+      }
     } catch (err) {
       setError(`Kaggle check failed: ${err.message}`);
     } finally {
-      setCheckingKaggle(false);
+      setCheckingSessions(false);
     }
   };
 
@@ -377,7 +504,12 @@ export default function ProbePanel({
         payload.report_path = failedProbesData.report_path;
       }
       const resolvedModel = resolveModelValue(model, customModel);
-      if (resolvedModel) payload.model = resolvedModel;
+      if (resolvedModel) {
+        payload.model = resolvedModel;
+        if (reasoningEffort && supportsReasoningEffort(resolvedModel)) {
+          payload.reasoning_effort = reasoningEffort;
+        }
+      }
       const res = await api.repairProbesBatch(payload);
       const batch = res?.batch;
       setStatusMsg(
@@ -386,8 +518,9 @@ export default function ProbePanel({
         } probe(s).`
       );
       await fetchProbeBatches(activeRunId);
+      if (onActivityChange) onActivityChange();
     } catch (err) {
-      setError(`Batch repair submit failed: ${err.message}`);
+      setError(`Batch fix failed: ${err.message}`);
     } finally {
       setSubmittingBatch(false);
     }
@@ -413,7 +546,12 @@ export default function ProbePanel({
         payload.report_path = failedProbesData.report_path;
       }
       const resolvedModel = resolveModelValue(model, customModel);
-      if (resolvedModel) payload.model = resolvedModel;
+      if (resolvedModel) {
+        payload.model = resolvedModel;
+        if (reasoningEffort && supportsReasoningEffort(resolvedModel)) {
+          payload.reasoning_effort = reasoningEffort;
+        }
+      }
       if (kaggleToken && kaggleToken.trim()) {
         payload.kaggle_token = kaggleToken.trim();
       }
@@ -430,33 +568,12 @@ export default function ProbePanel({
       );
       if (activeRunId) {
         await fetchRunSessions(activeRunId);
-        setSessionsOpen(true);
-      } else if (repushed) {
-        setSessionsOpen(true);
       }
+      if (onActivityChange) onActivityChange();
     } catch (err) {
       setError(`Probe repair failed: ${err.message}`);
     } finally {
       setRepairingProbes(false);
-    }
-  };
-
-  const handleImportProbe = async (e) => {
-    e.preventDefault();
-    setError('');
-    setStatusMsg('');
-    setImporting(true);
-    try {
-      const res = await api.importProbe({
-        probe_path: probeJsonPath.trim(),
-        report_path: importReportPath.trim(),
-      });
-      setImportResult(res);
-      setStatusMsg('Imported results into paper report.');
-    } catch (err) {
-      setError(`Import failed: ${err.message}`);
-    } finally {
-      setImporting(false);
     }
   };
 
@@ -465,11 +582,8 @@ export default function ProbePanel({
       <div className="card">
         <div className="card-header">
           <div>
-            <div className="step-kicker mono">STEP 04</div>
+            <div className="step-kicker mono">STEP 03 · GPU PROBER</div>
             <h2>Test GPU Fit</h2>
-            <p className="muted">
-              Run a quick GPU check to measure memory and speed.
-            </p>
           </div>
         </div>
 
@@ -503,19 +617,29 @@ export default function ProbePanel({
             {availableReports.length === 0 ? (
               <p className="muted">No analyzed papers yet.</p>
             ) : (
-              <div className="probe-chip-grid">
+              <div className="probe-paper-list">
                 {availableReports.map((rp) => {
                   const checked = selectedReports.has(rp);
+                  const meta = getPaperMeta(rp);
+                  const missingCode = meta !== null && !meta.has_verified_code;
                   return (
-                    <label key={rp} className={`probe-chip ${checked ? 'selected' : ''}`}>
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleReport(rp)}
-                      />
-                      <span className="probe-chip-text" title={rp}>
-                        {getPaperLabel(rp)}
+                    <label
+                      key={rp}
+                      className={`probe-paper-row${checked ? ' selected' : ''}${
+                        missingCode ? ' missing-code' : ''
+                      }`}
+                    >
+                      <span className="probe-paper-left">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleReport(rp)}
+                        />
+                        <span className="probe-paper-title" title={rp}>
+                          {getPaperLabel(rp)}
+                        </span>
                       </span>
+                      {missingCode && <StatusPill status="error" label="Missing code" />}
                     </label>
                   );
                 })}
@@ -523,19 +647,7 @@ export default function ProbePanel({
             )}
           </div>
 
-          <div className="form-grid-3 align-end">
-            <div className="field-group">
-              <label htmlFor="probe-backend">Run On</label>
-              <select
-                id="probe-backend"
-                value={backend}
-                onChange={(e) => setBackend(e.target.value)}
-              >
-                <option value="kaggle">Kaggle 2&times;T4</option>
-                <option value="export_only">Export Only</option>
-                <option value="local">Local</option>
-              </select>
-            </div>
+          <div className="form-grid-2 align-end">
             <div className="field-group">
               <label htmlFor="probe-budget">Test Size</label>
               <select
@@ -547,45 +659,22 @@ export default function ProbePanel({
                 <option value="standard">Standard (~50 steps)</option>
               </select>
             </div>
-            <ModelSelector
-              id="probe-model-select"
-              label="Codegen Model"
-              value={model}
-              customValue={customModel}
-              onChange={(val) => onModelChange && onModelChange(val)}
-              onCustomChange={(val) => onCustomModelChange && onCustomModelChange(val)}
-            />
-          </div>
-
-          <div className="form-grid-2 align-end">
-            <div className="field-group">
-              <label htmlFor="probe-kaggle-key">Kaggle API Key</label>
-              <input
-                id="probe-kaggle-key"
-                type="password"
-                placeholder="KGAT_... (optional, uses .env)"
-                value={kaggleToken}
-                onChange={(e) => onKaggleTokenChange && onKaggleTokenChange(e.target.value)}
-              />
-            </div>
             <div className="row-actions">
               <button
                 type="submit"
                 className="btn btn-primary"
                 style={{ flex: 1 }}
                 disabled={runningProbe || submittingBatch || repushing || selectedReports.size === 0}
-                title="Recommended: generate all probe scripts via OpenAI or Gemini Batch API (50% lower cost, async)"
               >
-                {submittingBatch ? 'Submitting Batch...' : 'Batch Generate (50% off)'}
+                {submittingBatch ? 'Submitting...' : 'Batch Run'}
               </button>
               <button
                 type="button"
                 className="btn btn-secondary"
                 disabled={runningProbe || submittingBatch || repushing || selectedReports.size === 0}
                 onClick={handleRunAutoProbe}
-                title="Generate and submit immediately (sync)"
               >
-                {runningProbe ? 'Running Test...' : 'Run Now'}
+                {runningProbe ? 'Running...' : 'Run Now'}
               </button>
               {backend === 'kaggle' && (
                 <button
@@ -593,7 +682,6 @@ export default function ProbePanel({
                   className="btn btn-secondary"
                   disabled={runningProbe || submittingBatch || repushing}
                   onClick={handleRepushLastBundle}
-                  title="Re-run the last saved test on Kaggle without calling AI again"
                 >
                   {repushing ? 'Re-running...' : 'Re-run Last'}
                 </button>
@@ -604,7 +692,17 @@ export default function ProbePanel({
 
         {probeBatches.length > 0 && (
           <div className="subpanel mt-md">
-            <div className="subpanel-title">Batch Codegen Jobs (OpenAI / Gemini)</div>
+            <div className="row-between mb-xs">
+              <div className="subpanel-title" style={{ marginBottom: 0 }}>Batch Jobs</div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={checkingBatches || !probeBatches.some((j) => isActiveJobStatus(j.status))}
+                onClick={handleCheckAllProbeBatches}
+              >
+                {checkingBatches ? 'Checking...' : 'Check Status'}
+              </button>
+            </div>
             <div className="table-wrap">
               <table className="data-table">
                 <thead>
@@ -619,11 +717,31 @@ export default function ProbePanel({
                 <tbody>
                   {probeBatches.map((job) => {
                     const isBusy = busyBatchId === job.batch_id;
+                    const linkedRuns = kaggleRunsByBatchId[job.batch_id] || [];
+                    const isHighlighted = highlightedBatchId === job.batch_id;
                     return (
-                      <tr key={job.batch_id}>
-                        <td className="mono">{job.batch_id}</td>
+                      <tr
+                        key={job.batch_id}
+                        className={isHighlighted ? 'row-linked-highlight' : ''}
+                        onMouseEnter={() => setHighlightedBatchId(job.batch_id)}
+                        onMouseLeave={() => setHighlightedBatchId('')}
+                      >
+                        <td>
+                          <div className="mono" title={job.batch_id}>
+                            {shortBatchId(job.batch_id)}
+                          </div>
+                          {linkedRuns.length > 0 && (
+                            <div className="source-link-list">
+                              {linkedRuns.map((lr) => (
+                                <span key={lr.ref} className="source-link-tag mono" title={lr.ref}>
+                                  ↳ {lr.slug || lr.ref}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </td>
                         <td className="mono">
-                          {job.provider} · {job.model}
+                          {job.kind === 'probe_repair' ? 'fix' : 'gen'} · {job.provider} · {job.model}
                         </td>
                         <td>
                           {job.imported
@@ -637,19 +755,31 @@ export default function ProbePanel({
                           <div className="row-actions">
                             <button
                               type="button"
-                              className="btn btn-secondary btn-sm"
-                              disabled={isBusy}
-                              onClick={() => handleCheckProbeBatch(job.batch_id)}
+                              className="btn btn-primary btn-sm"
+                              disabled={isBusy || checkingBatches || job.status !== 'completed'}
+                              onClick={() => handleImportProbeBatch(job.batch_id)}
                             >
-                              {isBusy ? 'Checking...' : 'Check Status'}
+                              {isBusy ? 'Importing...' : 'Import & Run'}
                             </button>
                             <button
                               type="button"
-                              className="btn btn-primary btn-sm"
-                              disabled={isBusy || job.status !== 'completed'}
-                              onClick={() => handleImportProbeBatch(job.batch_id)}
+                              className="btn btn-ghost btn-sm"
+                              disabled={
+                                isBusy ||
+                                checkingBatches ||
+                                isActiveJobStatus(job.status) ||
+                                linkedRuns.length > 0
+                              }
+                              title={
+                                isActiveJobStatus(job.status)
+                                  ? 'Cannot delete queued/running job'
+                                  : linkedRuns.length > 0
+                                    ? 'Delete linked Kaggle runs first'
+                                    : 'Delete batch job'
+                              }
+                              onClick={() => handleDeleteProbeBatch(job.batch_id)}
                             >
-                              Import &amp; Run
+                              Delete
                             </button>
                           </div>
                         </td>
@@ -662,330 +792,243 @@ export default function ProbePanel({
           </div>
         )}
 
-        {probeResult && (
+        {Array.isArray(probeResult?.skipped) && probeResult.skipped.length > 0 && (
           <div className="subpanel mt-md">
-            <div className="subpanel-title">Test Output</div>
-            {Array.isArray(probeResult.skipped) && probeResult.skipped.length > 0 && (
-              <div className="mb-sm">
-                <strong>Skipped:</strong>
-                <ul className="plain-list">
-                  {probeResult.skipped.map((s, i) => (
-                    <li key={i}>
-                      <span className="mono">{s.report_path?.split('/').pop()}</span>: {s.reason}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-            <JsonPreview title="Probe & Batch Details" data={probeResult} />
+            <div className="subpanel-title">Skipped</div>
+            <ul className="plain-list">
+              {probeResult.skipped.map((s, i) => (
+                <li key={i}>
+                  <span className="mono">{s.report_path?.split('/').pop()}</span>: {s.reason}
+                </li>
+              ))}
+            </ul>
           </div>
         )}
 
-        <div className="subpanel mt-md">
-          <div className="row-between">
-            <div>
-              <div className="subpanel-title" style={{ marginBottom: 2 }}>
-                Kaggle Runs
-              </div>
-              <span className="muted-sm">
-                Check status and logs for your Kaggle runs.
-              </span>
-            </div>
-            {(sessionsOpen || runSessions.length > 0 || recentSessions.length > 0) && (
+        {runSessions.length > 0 && (
+          <div className="subpanel mt-md">
+            <div className="row-between mb-xs">
+              <div className="subpanel-title" style={{ marginBottom: 0 }}>Kaggle Runs</div>
               <button
                 type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => setSessionsOpen((v) => !v)}
+                className="btn btn-secondary btn-sm"
+                disabled={
+                  checkingSessions ||
+                  Boolean(importingSessionRef) ||
+                  !runSessions.some((item) => isActiveJobStatus(getSessionStatus(item)))
+                }
+                onClick={handleCheckAllSessions}
               >
-                {sessionsOpen ? 'Hide' : 'Show'}
+                {checkingSessions ? 'Checking...' : 'Check Status'}
               </button>
-            )}
-          </div>
-
-          {sessionsOpen && runSessions.length > 0 && (
-            <div className="mt-sm">
-              <div className="subpanel-title" style={{ fontSize: '0.85rem' }}>
-                Runs for This Session
-              </div>
-              <div className="panel-stack" style={{ gap: 10 }}>
-                {runSessions.map((item) => {
-                  const itemRef = item.ref || `${item.user}/${item.slug}`;
-                  const isImportingThis = importingSessionRef === itemRef;
-                  return (
-                    <div key={itemRef} className="row-between">
-                      <div>
-                        <div className="row-actions" style={{ alignItems: 'center' }}>
-                          <span className="mono">{itemRef}</span>
-                          {item.imported && <StatusPill status="ok" label="imported" />}
-                        </div>
-                        {item.created_at && (
-                          <div className="muted-sm">{item.created_at}</div>
-                        )}
-                      </div>
-                      <div className="row-actions">
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-ghost"
-                          disabled={checkingKaggle || Boolean(importingSessionRef)}
-                          onClick={() => handleCheckSessionItem(item)}
-                        >
-                          Check
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-secondary"
-                          disabled={!activeRunId || checkingKaggle || Boolean(importingSessionRef)}
-                          onClick={() => handleImportSession(item.user, item.slug)}
-                        >
-                          {isImportingThis ? 'Importing...' : 'Import Results'}
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
             </div>
-          )}
-
-          <div className="mt-sm">
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              disabled={loadingSessions || checkingKaggle}
-              onClick={handleLoadMySessions}
-            >
-              {loadingSessions ? 'Loading...' : 'Check Kaggle Runs'}
-            </button>
-          </div>
-
-          {sessionsOpen && (
-            <div className="mt-sm">
-              {recentSessions.length > 0 && (
-                <div className="panel-stack" style={{ gap: 10 }}>
-                  {recentSessions.map((item) => (
-                    <div key={item.ref} className="row-between">
-                      <div>
-                        <div>{item.title}</div>
-                        <div className="muted-sm mono">{item.ref}</div>
+            <div className="panel-stack" style={{ gap: 8 }}>
+              {runSessions.map((item) => {
+                const itemRef = item.ref || `${item.user}/${item.slug}`;
+                const isImportingThis = importingSessionRef === itemRef;
+                const statusVal = getSessionStatus(item);
+                const sourceLabel = formatSessionSource(item);
+                const isHighlighted =
+                  Boolean(item.source_batch_id) && highlightedBatchId === item.source_batch_id;
+                return (
+                  <div
+                    key={itemRef}
+                    className={`kaggle-run-row row-between${isHighlighted ? ' row-linked-highlight' : ''}`}
+                    onMouseEnter={() => {
+                      if (item.source_batch_id) setHighlightedBatchId(item.source_batch_id);
+                    }}
+                    onMouseLeave={() => setHighlightedBatchId('')}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div className="row-actions" style={{ alignItems: 'center' }}>
+                        <span className="mono">{itemRef}</span>
+                        <StatusPill status={statusVal} />
+                        {item.imported && <StatusPill status="ok" label="imported" />}
                       </div>
+                      {sourceLabel && (
+                        <div className="source-link-tag mono" title={item.source_batch_id || sourceLabel}>
+                          ← {sourceLabel}
+                        </div>
+                      )}
+                    </div>
+                    <div className="row-actions">
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-secondary"
+                        disabled={!activeRunId || checkingSessions || Boolean(importingSessionRef)}
+                        onClick={() => handleImportSession(item.user, item.slug)}
+                      >
+                        {isImportingThis ? 'Importing...' : 'Import Results'}
+                      </button>
                       <button
                         type="button"
                         className="btn btn-sm btn-ghost"
-                        disabled={checkingKaggle}
-                        onClick={() => handleCheckSessionItem(item)}
+                        disabled={
+                          !activeRunId ||
+                          checkingSessions ||
+                          Boolean(importingSessionRef) ||
+                          isActiveJobStatus(statusVal)
+                        }
+                        title={
+                          isActiveJobStatus(statusVal)
+                            ? 'Cannot delete queued/running run'
+                            : 'Delete Kaggle run'
+                        }
+                        onClick={() => handleDeleteSession(item)}
                       >
-                        Check
+                        Delete
                       </button>
                     </div>
-                  ))}
-                </div>
-              )}
-
-              {kaggleSession && (
-                <div className="subpanel mt-sm" style={{ background: 'var(--bg-input)' }}>
-                  <div className="row-between mb-xs">
-                    <span className="mono">
-                      {kaggleSession.user}/{kaggleSession.slug}
-                    </span>
-                    <div className="row-actions" style={{ alignItems: 'center' }}>
-                      <StatusPill
-                        status={
-                          typeof kaggleSession.status === 'string'
-                            ? kaggleSession.status
-                            : kaggleSession.status?.status || 'queued'
-                        }
-                      />
-                      {activeRunId && (
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-secondary"
-                          disabled={Boolean(importingSessionRef)}
-                          onClick={() =>
-                            handleImportSession(kaggleSession.user, kaggleSession.slug)
-                          }
-                        >
-                          {importingSessionRef === `${kaggleSession.user}/${kaggleSession.slug}`
-                            ? 'Importing...'
-                            : 'Import Results'}
-                        </button>
-                      )}
-                    </div>
                   </div>
-                  {Array.isArray(kaggleSession.files) && kaggleSession.files.length > 0 && (
-                    <div className="muted-sm mb-xs">
-                      Files:{' '}
-                      <span className="mono">
-                        {kaggleSession.files
-                          .map((f) => (typeof f === 'string' ? f : f?.fileName || f?.file_name))
-                          .filter(Boolean)
-                          .join(', ')}
-                      </span>
-                    </div>
-                  )}
-                  {kaggleSession.log_tail && <pre className="code-block">{kaggleSession.log_tail}</pre>}
-                </div>
-              )}
+                );
+              })}
             </div>
-          )}
-        </div>
-
-        <details className="advanced-details mt-md">
-          <summary>Manual Import (Advanced)</summary>
-          <form onSubmit={handleImportProbe} className="form-stack mt-sm">
-            <div className="form-grid-2">
-              <div className="field-group">
-                <label>Test Result JSON Path</label>
-                <input
-                  type="text"
-                  placeholder="experiments/probes/auto_batch/probe_result.json"
-                  value={probeJsonPath}
-                  onChange={(e) => setProbeJsonPath(e.target.value)}
-                  required
-                />
-              </div>
-              <div className="field-group">
-                <label>Paper Report Path</label>
-                <input
-                  type="text"
-                  list="probe-reports-datalist"
-                  placeholder="parsed_papers/.../analysis/report.json"
-                  value={importReportPath}
-                  onChange={(e) => setImportReportPath(e.target.value)}
-                  required
-                />
-                <datalist id="probe-reports-datalist">
-                  {availableReports.map((rp) => (
-                    <option key={rp} value={rp} />
-                  ))}
-                </datalist>
-              </div>
-            </div>
-            <div className="form-actions">
-              <button type="submit" className="btn btn-secondary btn-sm" disabled={importing}>
-                {importing ? 'Importing...' : 'Import Results'}
-              </button>
-            </div>
-            <JsonPreview title="Import Result" data={importResult} />
-          </form>
-        </details>
+          </div>
+        )}
       </div>
 
       {/* Fix Failed Probes Panel */}
       <div className="card">
         <div className="card-header">
-          <div>
-            <h3>Fix Failed Probes</h3>
-            <p className="muted">
-              Select failed probe scripts to automatically fix and re-run on Kaggle.
-            </p>
-          </div>
+          <h3>Fix Failed Probes</h3>
           <button
             type="button"
             className="btn btn-secondary btn-sm"
             disabled={loadingFailedProbes}
-            onClick={() => fetchFailedProbes(activeRunId)}
+            onClick={() => fetchFailedProbes(activeRunId, { reportPath: selectedProbeReportPath })}
           >
             {loadingFailedProbes ? 'Refreshing...' : 'Refresh'}
           </button>
         </div>
 
-        {failedProbesData?.exists && (
-          <div className="mb-sm muted-sm">
-            Report: <span className="mono">{failedProbesData.report_path}</span> &bull;{' '}
-            {failedProbesData.total_jobs ?? 0} total job
-            {failedProbesData.total_jobs === 1 ? '' : 's'},{' '}
-            <strong>
-              {Array.isArray(failedProbesData.failed_jobs)
-                ? failedProbesData.failed_jobs.length
-                : 0}{' '}
-              failed
-            </strong>
-          </div>
-        )}
+        <div className="field-group mb-sm">
+          <label htmlFor="failed-probe-run-select">Completed Probe Run</label>
+          <select
+            id="failed-probe-run-select"
+            value={selectedProbeReportPath}
+            disabled={loadingFailedProbes}
+            onChange={(e) => {
+              const nextPath = e.target.value;
+              setSelectedProbeReportPath(nextPath);
+              setRepairProbesResult(null);
+              if (!nextPath) {
+                setFailedProbesData(null);
+                setSelectedFailedScripts(new Set());
+              } else {
+                fetchFailedProbes(activeRunId, { reportPath: nextPath });
+              }
+            }}
+          >
+            <option value="">None</option>
+            {availableProbeReports.map((r) => (
+              <option key={r.report_path} value={r.report_path}>
+                {r.label}
+              </option>
+            ))}
+          </select>
+        </div>
 
-        {(!Array.isArray(failedProbesData?.failed_jobs) ||
-          failedProbesData.failed_jobs.length === 0) ? (
-          <p className="muted">No failed probe jobs found for this session.</p>
+        {!selectedProbeReportPath ? (
+          <p className="muted">Select a completed probe run to view errors.</p>
         ) : (
-          <form onSubmit={handleRepairProbesBatch} className="form-stack">
-            <div className="row-between">
-              <span className="muted-sm">
-                {selectedFailedScripts.size} of {failedProbesData.failed_jobs.length} failed probe
-                {failedProbesData.failed_jobs.length === 1 ? '' : 's'} selected
-              </span>
-              <div className="row-actions">
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() =>
-                    setSelectedFailedScripts(
-                      new Set(
-                        failedProbesData.failed_jobs.map((j) => j.script).filter(Boolean)
-                      )
-                    )
-                  }
-                >
-                  Select All
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() => setSelectedFailedScripts(new Set())}
-                >
-                  Clear
-                </button>
+          <>
+            {failedProbesData?.exists && (
+              <div className="mb-sm muted-sm">
+                {failedProbesData.total_jobs ?? 0} total job
+                {failedProbesData.total_jobs === 1 ? '' : 's'},{' '}
+                <strong>
+                  {Array.isArray(failedProbesData.failed_jobs)
+                    ? failedProbesData.failed_jobs.length
+                    : 0}{' '}
+                  failed
+                </strong>
               </div>
-            </div>
+            )}
 
-            <div className="failed-jobs-list">
-              {failedProbesData.failed_jobs.map((job, idx) => {
-                const scriptName = job.script || '';
-                const checked = Boolean(scriptName) && selectedFailedScripts.has(scriptName);
-                const snippet = job.error || 'No error output captured.';
-                return (
-                  <label
-                    key={scriptName || job.job_id || `probe-${idx}`}
-                    className={`failed-job-card ${checked ? 'selected' : ''}`}
+            {(!Array.isArray(failedProbesData?.failed_jobs) ||
+              failedProbesData.failed_jobs.length === 0) ? (
+              <p className="muted">No failed probe jobs in this run.</p>
+            ) : (
+              <form onSubmit={handleRepairProbesBatch} className="form-stack">
+                <div className="row-between">
+                  <span className="muted-sm">
+                    {selectedFailedScripts.size} of {failedProbesData.failed_jobs.length} failed probe
+                    {failedProbesData.failed_jobs.length === 1 ? '' : 's'} selected
+                  </span>
+                  <div className="row-actions">
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() =>
+                        setSelectedFailedScripts(
+                          new Set(
+                            failedProbesData.failed_jobs.map((j) => j.script).filter(Boolean)
+                          )
+                        )
+                      }
+                    >
+                      Select All
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => setSelectedFailedScripts(new Set())}
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+
+                <div className="failed-jobs-list">
+                  {failedProbesData.failed_jobs.map((job, idx) => {
+                    const scriptName = job.script || '';
+                    const checked = Boolean(scriptName) && selectedFailedScripts.has(scriptName);
+                    const snippet = job.error || 'No error output captured.';
+                    return (
+                      <label
+                        key={scriptName || job.job_id || `probe-${idx}`}
+                        className={`failed-job-card ${checked ? 'selected' : ''}`}
+                      >
+                        <div className="failed-job-head">
+                          <div className="row-actions">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              disabled={!scriptName}
+                              onChange={() => toggleFailedScript(scriptName)}
+                            />
+                            <span className="cell-title">
+                              {getFailedScriptLabel(scriptName, job.job_id || `probe-${idx}`)}
+                            </span>
+                          </div>
+                          <StatusPill status={job.status || 'error'} />
+                        </div>
+                        <pre className="failed-job-snippet">{snippet}</pre>
+                      </label>
+                    );
+                  })}
+                </div>
+
+                <div className="form-actions">
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={repairingProbes || submittingBatch || selectedFailedScripts.size === 0}
                   >
-                    <div className="failed-job-head">
-                      <div className="row-actions">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          disabled={!scriptName}
-                          onChange={() => toggleFailedScript(scriptName)}
-                        />
-                        <span className="mono cell-title">
-                          {scriptName || job.job_id || `probe-${idx}`}
-                        </span>
-                      </div>
-                      <StatusPill status={job.status || 'error'} />
-                    </div>
-                    <pre className="failed-job-snippet">{snippet}</pre>
-                  </label>
-                );
-              })}
-            </div>
-
-            <div className="form-actions">
-              <button
-                type="submit"
-                className="btn btn-primary"
-                disabled={repairingProbes || submittingBatch || selectedFailedScripts.size === 0}
-                title="Recommended: repair selected probes via OpenAI or Gemini Batch API (50% lower cost)"
-              >
-                {submittingBatch ? 'Submitting Repair Batch...' : 'Batch Fix Selected (50% off)'}
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                disabled={repairingProbes || submittingBatch || selectedFailedScripts.size === 0}
-                onClick={handleRepairFailedProbes}
-              >
-                {repairingProbes ? 'Fixing & Re-pushing...' : 'Fix Now (Sync)'}
-              </button>
-            </div>
-          </form>
+                    {submittingBatch ? 'Submitting...' : 'Batch Fix'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={repairingProbes || submittingBatch || selectedFailedScripts.size === 0}
+                    onClick={handleRepairFailedProbes}
+                  >
+                    {repairingProbes ? 'Fixing...' : 'Fix Now'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </>
         )}
 
         {repairProbesResult && (
@@ -1002,8 +1045,6 @@ export default function ProbePanel({
             {repairProbesResult.repush ? ' and re-pushed to Kaggle.' : '.'}
           </div>
         )}
-
-        <JsonPreview title="Probe Repair Result" data={repairProbesResult} />
       </div>
     </div>
   );

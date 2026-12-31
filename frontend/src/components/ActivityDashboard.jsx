@@ -1,6 +1,13 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { api } from '../api.js';
-import { StatusPill, resolveModelValue } from './common.jsx';
+import {
+  StatusPill,
+  extractStatusString,
+  isActiveJobStatus,
+  loadKaggleStatusCache,
+  resolveModelValue,
+  saveKaggleStatusCache,
+} from './common.jsx';
 
 function shortId(id) {
   const s = String(id || '');
@@ -11,6 +18,7 @@ function shortId(id) {
 export default function ActivityDashboard({
   activeRunId,
   activeConfig,
+  refreshTrigger = 0,
   onJumpToStep,
   collapsed,
   onToggleCollapse,
@@ -19,145 +27,220 @@ export default function ActivityDashboard({
   const [probeBatches, setProbeBatches] = useState([]);
   const [expBatches, setExpBatches] = useState([]);
   const [kaggleSessions, setKaggleSessions] = useState([]);
-  const [kaggleStatusMap, setKaggleStatusMap] = useState({});
+  const [kaggleStatusMap, setKaggleStatusMap] = useState(() => loadKaggleStatusCache(activeRunId));
   const [refreshing, setRefreshing] = useState(false);
-  const [busyKey, setBusyKey] = useState('');
-  const [lastUpdated, setLastUpdated] = useState('');
+  const [checkingSection, setCheckingSection] = useState('');
 
   const analysisModelLabel =
     resolveModelValue(activeConfig.analysisModel, activeConfig.analysisCustomModel) || 'Default';
   const codegenModelLabel =
     resolveModelValue(activeConfig.codegenModel, activeConfig.codegenCustomModel) || 'Default';
 
-  const refreshAll = useCallback(async () => {
-    setRefreshing(true);
-    try {
-      const [aRes, pRes, eRes, kRes] = await Promise.allSettled([
-        activeRunId ? api.listAnalysisBatches(activeRunId) : Promise.resolve({ batches: [] }),
-        api.listProbeBatches(activeRunId || undefined),
-        api.listExperimentBatches('experiments/runner_bundle'),
-        activeRunId ? api.getRunKaggleSessions(activeRunId) : Promise.resolve({ sessions: [] }),
-      ]);
+  const expBundleDir = activeRunId ? `experiments/runs/${activeRunId}` : 'experiments/runner_bundle';
 
-      setAnalysisBatches(
-        aRes.status === 'fulfilled' && Array.isArray(aRes.value?.batches) ? aRes.value.batches : []
-      );
-      setProbeBatches(
-        pRes.status === 'fulfilled' && Array.isArray(pRes.value?.batches) ? pRes.value.batches : []
-      );
-      setExpBatches(
-        eRes.status === 'fulfilled' && Array.isArray(eRes.value?.batches) ? eRes.value.batches : []
-      );
-      setKaggleSessions(
-        kRes.status === 'fulfilled' && Array.isArray(kRes.value?.sessions) ? kRes.value.sessions : []
-      );
-      setLastUpdated(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
-    } finally {
-      setRefreshing(false);
-    }
-  }, [activeRunId]);
+  const refreshAll = useCallback(
+    async ({ pollActive = false, quiet = false } = {}) => {
+      if (!quiet) setRefreshing(true);
+      try {
+        const [aRes, pRes, eRes, kRes] = await Promise.allSettled([
+          activeRunId ? api.listAnalysisBatches(activeRunId) : Promise.resolve({ batches: [] }),
+          api.listProbeBatches(activeRunId || undefined),
+          api.listExperimentBatches(expBundleDir),
+          activeRunId ? api.getRunKaggleSessions(activeRunId) : Promise.resolve({ sessions: [] }),
+        ]);
+
+        let aList =
+          aRes.status === 'fulfilled' && Array.isArray(aRes.value?.batches) ? aRes.value.batches : [];
+        let pList =
+          pRes.status === 'fulfilled' && Array.isArray(pRes.value?.batches) ? pRes.value.batches : [];
+        let eList =
+          eRes.status === 'fulfilled' && Array.isArray(eRes.value?.batches) ? eRes.value.batches : [];
+        const kList =
+          kRes.status === 'fulfilled' && Array.isArray(kRes.value?.sessions) ? kRes.value.sessions : [];
+
+        if (pollActive) {
+          const activeAnalysis = aList.filter((b) => isActiveJobStatus(b.status));
+          const activeProbes = pList.filter((b) => isActiveJobStatus(b.status));
+          const activeExps = eList.filter((b) => isActiveJobStatus(b.status));
+
+          if (activeAnalysis.length + activeProbes.length + activeExps.length > 0) {
+            await Promise.allSettled([
+              ...(activeRunId
+                ? activeAnalysis.map((b) => api.checkAnalysisBatch(activeRunId, b.batch_id))
+                : []),
+              ...activeProbes.map((b) => api.checkProbeBatch(b.batch_id, activeRunId || undefined)),
+              ...activeExps.map((b) => api.checkExperimentBatch(b.batch_id, expBundleDir)),
+            ]);
+
+            const [a2, p2, e2] = await Promise.allSettled([
+              activeRunId ? api.listAnalysisBatches(activeRunId) : Promise.resolve({ batches: [] }),
+              api.listProbeBatches(activeRunId || undefined),
+              api.listExperimentBatches(expBundleDir),
+            ]);
+            if (a2.status === 'fulfilled' && Array.isArray(a2.value?.batches)) aList = a2.value.batches;
+            if (p2.status === 'fulfilled' && Array.isArray(p2.value?.batches)) pList = p2.value.batches;
+            if (e2.status === 'fulfilled' && Array.isArray(e2.value?.batches)) eList = e2.value.batches;
+          }
+        }
+
+        setAnalysisBatches(aList);
+        setProbeBatches(pList);
+        setExpBatches(eList);
+        setKaggleSessions(kList);
+      } finally {
+        if (!quiet) setRefreshing(false);
+      }
+    },
+    [activeRunId]
+  );
 
   useEffect(() => {
-    setKaggleStatusMap({});
-    refreshAll();
+    setKaggleStatusMap(loadKaggleStatusCache(activeRunId));
+    refreshAll({ pollActive: false, quiet: false });
+  }, [refreshAll, refreshTrigger, activeRunId]);
+
+  // Sync step statuses every 5 seconds
+  useEffect(() => {
+    const timer = setInterval(() => {
+      refreshAll({ pollActive: true, quiet: true });
+    }, 5000);
+    return () => clearInterval(timer);
   }, [refreshAll]);
 
-  const handleCheckAnalysis = async (batchId) => {
+  const getKaggleStatus = (s) =>
+    kaggleStatusMap[s.ref] || s.status || (s.imported ? 'completed' : 'queued');
+
+  const handleCheckAnalysisSection = async () => {
     if (!activeRunId) return;
-    setBusyKey(`a:${batchId}`);
+    const active = analysisBatches.filter((b) => isActiveJobStatus(b.status));
+    if (active.length === 0) return;
+    setCheckingSection('analysis');
     try {
-      await api.checkAnalysisBatch(activeRunId, batchId);
-      await refreshAll();
+      await Promise.allSettled(
+        active.map((b) => api.checkAnalysisBatch(activeRunId, b.batch_id))
+      );
+      await refreshAll({ pollActive: false, quiet: true });
     } finally {
-      setBusyKey('');
+      setCheckingSection('');
     }
   };
 
-  const handleCheckProbe = async (batchId) => {
-    setBusyKey(`p:${batchId}`);
+  const handleCheckProbeSection = async () => {
+    const active = probeBatches.filter((b) => isActiveJobStatus(b.status));
+    if (active.length === 0) return;
+    setCheckingSection('probe');
     try {
-      await api.checkProbeBatch(batchId, activeRunId || undefined);
-      await refreshAll();
+      await Promise.allSettled(
+        active.map((b) => api.checkProbeBatch(b.batch_id, activeRunId || undefined))
+      );
+      await refreshAll({ pollActive: false, quiet: true });
     } finally {
-      setBusyKey('');
+      setCheckingSection('');
     }
   };
 
-  const handleCheckExp = async (batchId) => {
-    setBusyKey(`e:${batchId}`);
+  const handleCheckExpSection = async () => {
+    const active = expBatches.filter((b) => isActiveJobStatus(b.status));
+    if (active.length === 0) return;
+    setCheckingSection('exp');
     try {
-      await api.checkExperimentBatch(batchId, 'experiments/runner_bundle');
-      await refreshAll();
+      await Promise.allSettled(
+        active.map((b) => api.checkExperimentBatch(b.batch_id, expBundleDir))
+      );
+      await refreshAll({ pollActive: false, quiet: true });
     } finally {
-      setBusyKey('');
+      setCheckingSection('');
     }
   };
 
-  const handleCheckKaggle = async (session) => {
-    if (!session?.user || !session?.slug) return;
-    const key = `k:${session.ref}`;
-    setBusyKey(key);
+  const handleCheckKaggleSection = async () => {
+    const active = kaggleSessions.filter(
+      (s) => s?.user && s?.slug && isActiveJobStatus(getKaggleStatus(s))
+    );
+    if (active.length === 0) return;
+    setCheckingSection('kaggle');
     try {
-      const res = await api.getKaggleSession(session.user, session.slug, activeConfig.kaggleToken);
-      const st = res?.status || res?.session?.status || 'checked';
-      setKaggleStatusMap((prev) => ({ ...prev, [session.ref]: st }));
-    } catch {
-      setKaggleStatusMap((prev) => ({ ...prev, [session.ref]: 'error' }));
+      const results = await Promise.allSettled(
+        active.map(async (s) => {
+          const res = await api.getKaggleSession(
+            s.user,
+            s.slug,
+            activeConfig.kaggleToken,
+            activeRunId
+          );
+          return [s.ref, extractStatusString(res, 'checked')];
+        })
+      );
+      const updates = {};
+      results.forEach((r, idx) => {
+        if (r.status === 'fulfilled') {
+          updates[r.value[0]] = r.value[1];
+        } else {
+          updates[active[idx].ref] = 'error';
+        }
+      });
+      if (Object.keys(updates).length > 0) {
+        saveKaggleStatusCache(activeRunId, updates);
+        setKaggleStatusMap((prev) => ({ ...prev, ...updates }));
+      }
     } finally {
-      setBusyKey('');
+      setCheckingSection('');
     }
   };
+
+  const activeAnalysisBatches = analysisBatches.filter((b) => isActiveJobStatus(b.status));
+  const activeProbeBatches = probeBatches.filter((b) => isActiveJobStatus(b.status));
+  const activeKaggleSessions = kaggleSessions.filter((s) => isActiveJobStatus(getKaggleStatus(s)));
+  const activeExpBatches = expBatches.filter((b) => isActiveJobStatus(b.status));
 
   const activeCount =
-    analysisBatches.filter((b) => ['pending', 'running'].includes(b.status)).length +
-    probeBatches.filter((b) => ['pending', 'running'].includes(b.status)).length +
-    expBatches.filter((b) => ['pending', 'running'].includes(b.status)).length;
+    activeAnalysisBatches.length +
+    activeProbeBatches.length +
+    activeKaggleSessions.length +
+    activeExpBatches.length;
 
-  const totalCount =
-    analysisBatches.length + probeBatches.length + expBatches.length + kaggleSessions.length;
-
-  if (collapsed) {
-    return (
-      <aside className="activity-rail collapsed" aria-label="Model Activity">
+  return (
+    <aside
+      className={`activity-rail${collapsed ? ' collapsed' : ''}`}
+      aria-label="Model Activity Dashboard"
+    >
+      <div className="rail-collapsed-bar">
         <button
           type="button"
           className="rail-expand-btn"
           onClick={onToggleCollapse}
-          title="Open Model Activity Dashboard"
+          title="Open Model Monitor"
         >
-          <span className="mono">{activeCount > 0 ? `${activeCount}●` : '☰'}</span>
+          <span className="mono">{activeCount > 0 ? `${activeCount}●` : '‹'}</span>
         </button>
-      </aside>
-    );
-  }
-
-  return (
-    <aside className="activity-rail" aria-label="Model Activity Dashboard">
-      <div className="rail-header">
-        <div>
-          <div className="topbar-kicker mono">MODEL MONITOR</div>
-          <div className="rail-title">Active Jobs</div>
-        </div>
-        <div className="row-actions">
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            disabled={refreshing}
-            onClick={refreshAll}
-            title="Refresh job lists"
-          >
-            {refreshing ? '...' : 'Refresh'}
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={onToggleCollapse}
-            title="Hide panel"
-          >
-            &times;
-          </button>
-        </div>
       </div>
+
+      <div className="rail-inner">
+        <div className="rail-header">
+          <div>
+            <div className="topbar-kicker mono">MODEL MONITOR</div>
+            <div className="rail-title">Active Jobs</div>
+          </div>
+          <div className="row-actions">
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={refreshing}
+              onClick={refreshAll}
+              title="Refresh job lists"
+            >
+              {refreshing ? '...' : 'Refresh'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={onToggleCollapse}
+              title="Close Model Monitor"
+            >
+              &rsaquo;
+            </button>
+          </div>
+        </div>
 
       <div className="rail-section">
         <div className="rail-section-head">
@@ -174,143 +257,128 @@ export default function ActivityDashboard({
             <span className="mono rail-kv-val">{codegenModelLabel}</span>
           </div>
           <div className="rail-kv">
+            <span className="muted-sm">Run On</span>
+            <span className="mono rail-kv-val">{activeConfig.backend || 'kaggle'}</span>
+          </div>
+          <div className="rail-kv">
             <span className="muted-sm">Kaggle Key</span>
             <span className="mono rail-kv-val">
-              {activeConfig.kaggleToken ? 'Custom key' : '.env'}
+              {activeConfig.kaggleToken ? 'Set' : 'Default'}
             </span>
           </div>
         </div>
       </div>
 
       <div className="rail-scroll">
-        {/* Step 2: Analysis Batches */}
-        <div className="rail-section">
-          <div className="rail-section-head">
-            <button
-              type="button"
-              className="link-btn"
-              onClick={() => onJumpToStep && onJumpToStep('runs')}
-            >
-              Step 02 · Analysis ({analysisBatches.length})
-            </button>
+        {activeCount === 0 && (
+          <div className="rail-section">
+            <div className="muted-sm">No active jobs or runs.</div>
           </div>
-          {analysisBatches.length === 0 ? (
-            <div className="muted-sm">No analysis batches yet.</div>
-          ) : (
-            <div className="rail-job-list">
-              {analysisBatches.slice(0, 4).map((job) => {
-                const key = `a:${job.batch_id}`;
-                return (
-                  <div key={job.batch_id} className="rail-job-card">
-                    <div className="rail-job-top">
-                      <span className="mono rail-job-model">{job.model}</span>
-                      <StatusPill status={job.status} />
-                    </div>
-                    <div className="rail-job-meta">
-                      <span className="mono" title={job.batch_id}>
-                        {shortId(job.batch_id)}
-                      </span>
-                      <span>
-                        {job.imported
-                          ? `${job.imported_count ?? 0}/${job.paper_count ?? 0} imported`
-                          : `${job.paper_count ?? 0} papers`}
-                      </span>
-                    </div>
-                    <div className="rail-job-actions">
-                      <button
-                        type="button"
-                        className="link-btn"
-                        disabled={busyKey === key}
-                        onClick={() => handleCheckAnalysis(job.batch_id)}
-                      >
-                        {busyKey === key ? 'Checking...' : 'Check status'}
-                      </button>
-                      <button
-                        type="button"
-                        className="link-btn"
-                        onClick={() => onJumpToStep && onJumpToStep('runs')}
-                      >
-                        Open Step 2 →
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
+        )}
 
-        {/* Step 4: Probe Batches */}
-        <div className="rail-section">
-          <div className="rail-section-head">
-            <button
-              type="button"
-              className="link-btn"
-              onClick={() => onJumpToStep && onJumpToStep('probe')}
-            >
-              Step 04 · Probe Codegen ({probeBatches.length})
-            </button>
-          </div>
-          {probeBatches.length === 0 ? (
-            <div className="muted-sm">No probe batches yet.</div>
-          ) : (
-            <div className="rail-job-list">
-              {probeBatches.slice(0, 4).map((job) => {
-                const key = `p:${job.batch_id}`;
-                return (
-                  <div key={job.batch_id} className="rail-job-card">
-                    <div className="rail-job-top">
-                      <span className="mono rail-job-model">
-                        {job.kind === 'probe_repair' ? 'fix' : 'gen'} · {job.model}
-                      </span>
-                      <StatusPill status={job.status} />
-                    </div>
-                    <div className="rail-job-meta">
-                      <span className="mono" title={job.batch_id}>
-                        {shortId(job.batch_id)}
-                      </span>
-                      <span>{job.script_count ?? 0} scripts</span>
-                    </div>
-                    <div className="rail-job-actions">
-                      <button
-                        type="button"
-                        className="link-btn"
-                        disabled={busyKey === key}
-                        onClick={() => handleCheckProbe(job.batch_id)}
-                      >
-                        {busyKey === key ? 'Checking...' : 'Check status'}
-                      </button>
-                      <button
-                        type="button"
-                        className="link-btn"
-                        onClick={() => onJumpToStep && onJumpToStep('probe')}
-                      >
-                        Open Step 4 →
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        {/* Step 4: Kaggle Runs */}
-        {kaggleSessions.length > 0 && (
+        {/* Step 2: Active Analysis Batches */}
+        {activeAnalysisBatches.length > 0 && (
           <div className="rail-section">
             <div className="rail-section-head">
               <button
                 type="button"
                 className="link-btn"
-                onClick={() => onJumpToStep && onJumpToStep('probe')}
+                onClick={() => onJumpToStep && onJumpToStep('runs')}
               >
-                Kaggle GPU Runs ({kaggleSessions.length})
+                Step 02 · Analysis ({activeAnalysisBatches.length})
+              </button>
+              <button
+                type="button"
+                className="link-btn"
+                disabled={checkingSection === 'analysis'}
+                onClick={handleCheckAnalysisSection}
+              >
+                {checkingSection === 'analysis' ? 'Checking...' : 'Check status'}
               </button>
             </div>
             <div className="rail-job-list">
-              {kaggleSessions.slice(0, 4).map((s) => {
-                const key = `k:${s.ref}`;
-                const st = kaggleStatusMap[s.ref] || (s.imported ? 'completed' : 'queued');
+              {activeAnalysisBatches.map((job) => (
+                <div key={job.batch_id} className="rail-job-card">
+                  <div className="rail-job-top">
+                    <span className="mono rail-job-model">{job.model}</span>
+                    <StatusPill status={job.status} />
+                  </div>
+                  <div className="rail-job-meta">
+                    <span className="mono" title={job.batch_id}>
+                      {shortId(job.batch_id)}
+                    </span>
+                    <span>{job.paper_count ?? 0} papers</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Step 4: Active Probe Batches */}
+        {activeProbeBatches.length > 0 && (
+          <div className="rail-section">
+            <div className="rail-section-head">
+              <button
+                type="button"
+                className="link-btn"
+                onClick={() => onJumpToStep && onJumpToStep('rerank')}
+              >
+                Step 03 · Probe Codegen ({activeProbeBatches.length})
+              </button>
+              <button
+                type="button"
+                className="link-btn"
+                disabled={checkingSection === 'probe'}
+                onClick={handleCheckProbeSection}
+              >
+                {checkingSection === 'probe' ? 'Checking...' : 'Check status'}
+              </button>
+            </div>
+            <div className="rail-job-list">
+              {activeProbeBatches.map((job) => (
+                <div key={job.batch_id} className="rail-job-card">
+                  <div className="rail-job-top">
+                    <span className="mono rail-job-model">
+                      {job.kind === 'probe_repair' ? 'fix' : 'gen'} · {job.model}
+                    </span>
+                    <StatusPill status={job.status} />
+                  </div>
+                  <div className="rail-job-meta">
+                    <span className="mono" title={job.batch_id}>
+                      {shortId(job.batch_id)}
+                    </span>
+                    <span>{job.script_count ?? 0} scripts</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Step 4: Active Kaggle Runs */}
+        {activeKaggleSessions.length > 0 && (
+          <div className="rail-section">
+            <div className="rail-section-head">
+              <button
+                type="button"
+                className="link-btn"
+                onClick={() => onJumpToStep && onJumpToStep('rerank')}
+              >
+                Kaggle GPU Runs ({activeKaggleSessions.length})
+              </button>
+              <button
+                type="button"
+                className="link-btn"
+                disabled={checkingSection === 'kaggle'}
+                onClick={handleCheckKaggleSection}
+              >
+                {checkingSection === 'kaggle' ? 'Checking...' : 'Check status'}
+              </button>
+            </div>
+            <div className="rail-job-list">
+              {activeKaggleSessions.map((s) => {
+                const st = getKaggleStatus(s);
                 return (
                   <div key={s.ref} className="rail-job-card">
                     <div className="rail-job-top">
@@ -319,23 +387,6 @@ export default function ActivityDashboard({
                       </span>
                       <StatusPill status={st} />
                     </div>
-                    <div className="rail-job-actions">
-                      <button
-                        type="button"
-                        className="link-btn"
-                        disabled={busyKey === key}
-                        onClick={() => handleCheckKaggle(s)}
-                      >
-                        {busyKey === key ? 'Checking...' : 'Check Kaggle'}
-                      </button>
-                      <button
-                        type="button"
-                        className="link-btn"
-                        onClick={() => onJumpToStep && onJumpToStep('probe')}
-                      >
-                        Open Step 4 →
-                      </button>
-                    </div>
                   </div>
                 );
               })}
@@ -343,65 +394,47 @@ export default function ActivityDashboard({
           </div>
         )}
 
-        {/* Step 5: Experiment Batches */}
-        <div className="rail-section">
-          <div className="rail-section-head">
-            <button
-              type="button"
-              className="link-btn"
-              onClick={() => onJumpToStep && onJumpToStep('experiments')}
-            >
-              Step 05 · Experiments ({expBatches.length})
-            </button>
-          </div>
-          {expBatches.length === 0 ? (
-            <div className="muted-sm">No experiment batches yet.</div>
-          ) : (
-            <div className="rail-job-list">
-              {expBatches.slice(0, 4).map((job) => {
-                const key = `e:${job.batch_id}`;
-                return (
-                  <div key={job.batch_id} className="rail-job-card">
-                    <div className="rail-job-top">
-                      <span className="mono rail-job-model">
-                        {job.kind === 'experiment_repair' ? 'fix' : 'build'} · {job.model}
-                      </span>
-                      <StatusPill status={job.status} />
-                    </div>
-                    <div className="rail-job-meta">
-                      <span className="mono" title={job.batch_id}>
-                        {shortId(job.batch_id)}
-                      </span>
-                      <span>{job.script_count ?? 0} scripts</span>
-                    </div>
-                    <div className="rail-job-actions">
-                      <button
-                        type="button"
-                        className="link-btn"
-                        disabled={busyKey === key}
-                        onClick={() => handleCheckExp(job.batch_id)}
-                      >
-                        {busyKey === key ? 'Checking...' : 'Check status'}
-                      </button>
-                      <button
-                        type="button"
-                        className="link-btn"
-                        onClick={() => onJumpToStep && onJumpToStep('experiments')}
-                      >
-                        Open Step 5 →
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
+        {/* Step 5: Active Experiment Batches */}
+        {activeExpBatches.length > 0 && (
+          <div className="rail-section">
+            <div className="rail-section-head">
+              <button
+                type="button"
+                className="link-btn"
+                onClick={() => onJumpToStep && onJumpToStep('experiments')}
+              >
+                Step 04 · Experiments ({activeExpBatches.length})
+              </button>
+              <button
+                type="button"
+                className="link-btn"
+                disabled={checkingSection === 'exp'}
+                onClick={handleCheckExpSection}
+              >
+                {checkingSection === 'exp' ? 'Checking...' : 'Check status'}
+              </button>
             </div>
-          )}
-        </div>
+            <div className="rail-job-list">
+              {activeExpBatches.map((job) => (
+                <div key={job.batch_id} className="rail-job-card">
+                  <div className="rail-job-top">
+                    <span className="mono rail-job-model">
+                      {job.kind === 'experiment_repair' ? 'fix' : 'build'} · {job.model}
+                    </span>
+                    <StatusPill status={job.status} />
+                  </div>
+                  <div className="rail-job-meta">
+                    <span className="mono" title={job.batch_id}>
+                      {shortId(job.batch_id)}
+                    </span>
+                    <span>{job.script_count ?? 0} scripts</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
-
-      <div className="rail-footer muted-sm">
-        <span>{totalCount} tracked job{totalCount === 1 ? '' : 's'}</span>
-        {lastUpdated && <span className="mono">{lastUpdated}</span>}
       </div>
     </aside>
   );

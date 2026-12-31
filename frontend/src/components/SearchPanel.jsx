@@ -253,7 +253,6 @@ export default function SearchPanel({ activeRunId = '', onRunCreated }) {
           <div>
             <div className="step-kicker mono">STEP 01</div>
             <h2>Find Papers</h2>
-            <p className="muted">Choose a field and topic to find papers with public code.</p>
           </div>
         </div>
 

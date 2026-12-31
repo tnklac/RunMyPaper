@@ -11,11 +11,14 @@ import SearchPanel from './components/SearchPanel.jsx';
 const CONTEXT_CONFIG_STORAGE_KEY = 'rmp-context-configs';
 const NEW_SESSION_CONFIG_KEY = '__new__';
 const EMPTY_CONTEXT_CONFIG = {
+  backend: 'kaggle',
   kaggleToken: '',
   analysisModel: '',
   analysisCustomModel: '',
+  analysisReasoning: '',
   codegenModel: '',
   codegenCustomModel: '',
+  codegenReasoning: '',
 };
 
 function loadSavedContextConfigs() {
@@ -32,9 +35,8 @@ function loadSavedContextConfigs() {
 const TIMELINE_STEPS = [
   { id: 'search', num: 1, label: 'Find Papers' },
   { id: 'runs', num: 2, label: 'Parse & Analyze' },
-  { id: 'rerank', num: 3, label: 'Ranked Papers' },
-  { id: 'probe', num: 4, label: 'Test GPU Fit' },
-  { id: 'experiments', num: 5, label: 'Run Experiments' },
+  { id: 'rerank', num: 3, label: 'Rank & Test GPU Fit' },
+  { id: 'experiments', num: 4, label: 'Run Experiments' },
 ];
 
 export default function App() {
@@ -57,6 +59,11 @@ export default function App() {
   const [activeStepId, setActiveStepId] = useState('search');
   const [freshSessionKey, setFreshSessionKey] = useState(0);
   const [railCollapsed, setRailCollapsed] = useState(false);
+  const [activityRefreshKey, setActivityRefreshKey] = useState(0);
+
+  const bumpActivity = useCallback(() => {
+    setActivityRefreshKey((n) => n + 1);
+  }, []);
 
   const activeConfigKey = activeRunId || NEW_SESSION_CONFIG_KEY;
   const activeConfig = useMemo(
@@ -216,9 +223,15 @@ export default function App() {
   };
 
   const handleReportPathsLoaded = useCallback((map, papers) => {
-    setPlanReportPaths(Object.values(map || {}));
+    const pathMap = map || {};
+    setPlanReportPaths(Object.values(pathMap));
     if (Array.isArray(papers)) {
-      setRankedPapers(papers);
+      setRankedPapers(
+        papers.map((p) => ({
+          ...p,
+          report_path: p.report_path || pathMap[p.paper_id] || '',
+        }))
+      );
     }
   }, []);
 
@@ -331,33 +344,26 @@ export default function App() {
             </select>
           </div>
 
-          <div className="field-group mt-sm">
-            <label htmlFor="sidebar-report-select">Current Report</label>
-            <select
-              id="sidebar-report-select"
-              value={activeReportPath}
-              onChange={(e) => setActiveReportPath(e.target.value)}
-            >
-              {availableReports.length === 0 ? (
-                <option value="">No reports yet</option>
-              ) : (
-                availableReports.map((rp) => (
-                  <option key={rp} value={rp}>
-                    {rp.split('/').pop()}
-                  </option>
-                ))
-              )}
-            </select>
-          </div>
-
           <div className="sidebar-divider" />
 
           <div className="context-head">
             <span>Config</span>
-            <span className="muted-sm">Saved per session</span>
           </div>
 
           <div className="field-group">
+            <label htmlFor="sidebar-backend">Run On</label>
+            <select
+              id="sidebar-backend"
+              value={activeConfig.backend}
+              onChange={(e) => updateActiveConfig({ backend: e.target.value })}
+            >
+              <option value="kaggle">Kaggle 2&times;T4</option>
+              <option value="local">Local</option>
+              <option value="export_only">Export Only</option>
+            </select>
+          </div>
+
+          <div className="field-group mt-sm">
             <label htmlFor="sidebar-kaggle-key">Kaggle API Key</label>
             <input
               id="sidebar-kaggle-key"
@@ -374,8 +380,10 @@ export default function App() {
               label="Analysis Model"
               value={activeConfig.analysisModel}
               customValue={activeConfig.analysisCustomModel}
+              reasoningValue={activeConfig.analysisReasoning || ''}
               onChange={(val) => updateActiveConfig({ analysisModel: val })}
               onCustomChange={(val) => updateActiveConfig({ analysisCustomModel: val })}
+              onReasoningChange={(val) => updateActiveConfig({ analysisReasoning: val })}
             />
           </div>
 
@@ -385,8 +393,10 @@ export default function App() {
               label="Codegen Model"
               value={activeConfig.codegenModel}
               customValue={activeConfig.codegenCustomModel}
+              reasoningValue={activeConfig.codegenReasoning || ''}
               onChange={(val) => updateActiveConfig({ codegenModel: val })}
               onCustomChange={(val) => updateActiveConfig({ codegenCustomModel: val })}
+              onReasoningChange={(val) => updateActiveConfig({ codegenReasoning: val })}
             />
           </div>
 
@@ -396,22 +406,14 @@ export default function App() {
 
       <main className="main-content">
         <header className="topbar">
-          <div>
-            <div className="topbar-kicker mono">PAPER WORKBENCH</div>
-            <h1 className="topbar-title">Paper-to-Experiment Pipeline</h1>
-          </div>
-          <div className="topbar-meta">
-            {activeRunId && (
+          <h1 className="topbar-title">Paper-to-Experiment Pipeline</h1>
+          {activeRunId && (
+            <div className="topbar-meta">
               <span className="meta-chip">
                 Session: <strong className="mono">{activeRunId}</strong>
               </span>
-            )}
-            {activeReportPath && (
-              <span className="meta-chip">
-                Report: <strong className="mono">{activeReportPath.split('/').pop()}</strong>
-              </span>
-            )}
-          </div>
+            </div>
+          )}
         </header>
 
         <div className="content-body step-stage">
@@ -433,10 +435,10 @@ export default function App() {
                 activeRunId={activeRunId}
                 model={activeConfig.analysisModel}
                 customModel={activeConfig.analysisCustomModel}
-                onModelChange={(val) => updateActiveConfig({ analysisModel: val })}
-                onCustomModelChange={(val) => updateActiveConfig({ analysisCustomModel: val })}
+                reasoningEffort={activeConfig.analysisReasoning}
                 onRefreshRuns={refreshRuns}
                 onAnalysisComplete={handleAnalysisComplete}
+                onActivityChange={bumpActivity}
               />
             </section>
           )}
@@ -447,34 +449,28 @@ export default function App() {
               data-step-id="rerank"
               className={`step-view ${activeStepId === 'rerank' ? 'is-active' : 'is-hidden'}`}
             >
-              <RerankPanel
-                activeRunId={activeRunId}
-                refreshTrigger={planRefreshTrigger}
-                onSelectForExperiments={handleSelectForExperiments}
-                onReportPathsLoaded={handleReportPathsLoaded}
-              />
-            </section>
-          )}
-
-          {stepUnlocked.probe && (
-            <section
-              id="step-probe"
-              data-step-id="probe"
-              className={`step-view ${activeStepId === 'probe' ? 'is-active' : 'is-hidden'}`}
-            >
-              <ProbePanel
-                activeRunId={activeRunId}
-                activeReportPath={activeReportPath}
-                availableReports={availableReports}
-                rankedPapers={rankedPapers}
-                model={activeConfig.codegenModel}
-                customModel={activeConfig.codegenCustomModel}
-                onModelChange={(val) => updateActiveConfig({ codegenModel: val })}
-                onCustomModelChange={(val) => updateActiveConfig({ codegenCustomModel: val })}
-                kaggleToken={activeConfig.kaggleToken}
-                onKaggleTokenChange={(val) => updateActiveConfig({ kaggleToken: val })}
-                onProbesImported={() => activeRunId && setPlanRefreshTrigger((n) => n + 1)}
-              />
+              <div className="panel-stack" style={{ gap: 20 }}>
+                <RerankPanel
+                  activeRunId={activeRunId}
+                  refreshTrigger={planRefreshTrigger}
+                  onSelectForExperiments={handleSelectForExperiments}
+                  onReportPathsLoaded={handleReportPathsLoaded}
+                />
+                {stepUnlocked.probe && (
+                  <ProbePanel
+                    activeRunId={activeRunId}
+                    availableReports={availableReports}
+                    rankedPapers={rankedPapers}
+                    backend={activeConfig.backend}
+                    model={activeConfig.codegenModel}
+                    customModel={activeConfig.codegenCustomModel}
+                    reasoningEffort={activeConfig.codegenReasoning}
+                    kaggleToken={activeConfig.kaggleToken}
+                    onProbesImported={() => activeRunId && setPlanRefreshTrigger((n) => n + 1)}
+                    onActivityChange={bumpActivity}
+                  />
+                )}
+              </div>
             </section>
           )}
 
@@ -485,15 +481,16 @@ export default function App() {
               className={`step-view ${activeStepId === 'experiments' ? 'is-active' : 'is-hidden'}`}
             >
               <ExperimentRunnerPanel
+                activeRunId={activeRunId}
                 activeReportPath={activeReportPath}
                 availableReports={availableReports}
                 rankedPapers={rankedPapers}
+                backend={activeConfig.backend}
                 model={activeConfig.codegenModel}
                 customModel={activeConfig.codegenCustomModel}
-                onModelChange={(val) => updateActiveConfig({ codegenModel: val })}
-                onCustomModelChange={(val) => updateActiveConfig({ codegenCustomModel: val })}
+                reasoningEffort={activeConfig.codegenReasoning}
                 kaggleToken={activeConfig.kaggleToken}
-                onKaggleTokenChange={(val) => updateActiveConfig({ kaggleToken: val })}
+                onActivityChange={bumpActivity}
               />
             </section>
           )}
@@ -503,10 +500,12 @@ export default function App() {
       <ActivityDashboard
         activeRunId={activeRunId}
         activeConfig={activeConfig}
+        refreshTrigger={activityRefreshKey}
         collapsed={railCollapsed}
         onToggleCollapse={() => setRailCollapsed((v) => !v)}
         onJumpToStep={(stepId) => {
-          if (stepUnlocked[stepId]) goToStep(stepId);
+          const target = stepId === 'probe' ? 'rerank' : stepId;
+          if (stepUnlocked[target]) goToStep(target);
         }}
       />
     </div>

@@ -37,12 +37,14 @@ export const api = {
 
   getRun: (runId) => request(`/papers/runs/${encodeURIComponent(runId)}`),
 
-  uploadRunPdf: (runId, paperId, file) =>
-    request(`/papers/runs/${encodeURIComponent(runId)}/${encodeURIComponent(paperId)}/pdf`, {
+  uploadRunPdf: (runId, paperId, file) => {
+    const shortId = String(paperId || '').split('/').filter(Boolean).pop() || String(paperId || '');
+    return request(`/papers/runs/${encodeURIComponent(runId)}/${encodeURIComponent(shortId)}/pdf`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/pdf' },
       body: file,
-    }),
+    });
+  },
 
   analyzeRun: (runId, payload) => jsonPost(`/papers/runs/${encodeURIComponent(runId)}/analyze`, payload),
 
@@ -60,6 +62,13 @@ export const api = {
   importAnalysisBatch: (runId, batchId) => {
     const encodedBatch = String(batchId).split('/').map(encodeURIComponent).join('/');
     return jsonPost(`/papers/runs/${encodeURIComponent(runId)}/analysis-batches/${encodedBatch}/import`, {});
+  },
+
+  deleteAnalysisBatch: (runId, batchId) => {
+    const encodedBatch = String(batchId).split('/').map(encodeURIComponent).join('/');
+    return request(`/papers/runs/${encodeURIComponent(runId)}/analysis-batches/${encodedBatch}`, {
+      method: 'DELETE',
+    });
   },
 
   getRunPlan: (runId) => request(`/papers/runs/${encodeURIComponent(runId)}/plan`),
@@ -88,10 +97,21 @@ export const api = {
     return jsonPost(`/probes/batches/${encodedBatch}/import`, payload || {});
   },
 
+  deleteProbeBatch: (batchId, runId) => {
+    const encodedBatch = String(batchId).split('/').map(encodeURIComponent).join('/');
+    const suffix = runId ? `?run_id=${encodeURIComponent(runId)}` : '';
+    return request(`/probes/batches/${encodedBatch}${suffix}`, { method: 'DELETE' });
+  },
+
   repushProbeBundle: (payload) => jsonPost('/probes/repush', payload),
 
-  getFailedProbes: (runId) =>
-    request(`/probes/failed${runId ? `?run_id=${encodeURIComponent(runId)}` : ''}`),
+  getFailedProbes: (runId, reportPath) => {
+    const params = new URLSearchParams();
+    if (runId) params.set('run_id', runId);
+    if (reportPath) params.set('report_path', reportPath);
+    const qs = params.toString();
+    return request(`/probes/failed${qs ? `?${qs}` : ''}`);
+  },
 
   repairProbes: (payload) => jsonPost('/probes/repair', payload),
 
@@ -105,16 +125,32 @@ export const api = {
     return request(`/kaggle/sessions/recent?${params.toString()}`);
   },
 
-  getKaggleSession: (user, slug, token) => {
-    const suffix = token && token.trim() ? `?token=${encodeURIComponent(token.trim())}` : '';
-    return request(`/kaggle/sessions/${encodeURIComponent(user)}/${encodeURIComponent(slug)}${suffix}`);
+  getKaggleSession: (user, slug, token, runId) => {
+    const params = new URLSearchParams();
+    if (token && token.trim()) params.set('token', token.trim());
+    if (runId) params.set('run_id', runId);
+    const qs = params.toString();
+    return request(
+      `/kaggle/sessions/${encodeURIComponent(user)}/${encodeURIComponent(slug)}${qs ? `?${qs}` : ''}`
+    );
   },
 
   getRunKaggleSessions: (runId) =>
     request(`/papers/runs/${encodeURIComponent(runId)}/kaggle-sessions`),
 
+  deleteRunKaggleSession: (runId, user, slug) =>
+    request(
+      `/papers/runs/${encodeURIComponent(runId)}/kaggle-sessions/${encodeURIComponent(user)}/${encodeURIComponent(slug)}`,
+      { method: 'DELETE' }
+    ),
+
   importKaggleSession: (user, slug, payload) =>
     jsonPost(`/kaggle/sessions/${encodeURIComponent(user)}/${encodeURIComponent(slug)}/import`, payload),
+
+  importExperimentKaggleSession: (user, slug, payload) =>
+    jsonPost(`/experiments/kaggle-sessions/${encodeURIComponent(user)}/${encodeURIComponent(slug)}/import`, payload),
+
+  repushExperimentBundle: (payload) => jsonPost('/experiments/repush', payload),
 
   listExperiments: (reportPath) =>
     request(`/experiments/list?report_path=${encodeURIComponent(reportPath)}`),
@@ -123,8 +159,12 @@ export const api = {
 
   buildExperimentsBatch: (payload) => jsonPost('/experiments/build-batch', payload),
 
-  getExperimentBundleStatus: (bundleDir) =>
-    request(`/experiments/bundle-status?bundle_dir=${encodeURIComponent(bundleDir)}`),
+  getExperimentBundleStatus: (bundleDir, runId, reportPath) => {
+    const params = new URLSearchParams({ bundle_dir: bundleDir });
+    if (runId) params.set('run_id', runId);
+    if (reportPath) params.set('report_path', reportPath);
+    return request(`/experiments/bundle-status?${params.toString()}`);
+  },
 
   repairExperiments: (payload) => jsonPost('/experiments/repair', payload),
 
@@ -142,5 +182,14 @@ export const api = {
   importExperimentBatch: (batchId, payload) => {
     const encodedBatch = String(batchId).split('/').map(encodeURIComponent).join('/');
     return jsonPost(`/experiments/batches/${encodedBatch}/import`, payload || {});
+  },
+
+  deleteExperimentBatch: (batchId, bundleDir, runId) => {
+    const encodedBatch = String(batchId).split('/').map(encodeURIComponent).join('/');
+    const params = new URLSearchParams();
+    if (bundleDir) params.set('bundle_dir', bundleDir);
+    if (runId) params.set('run_id', runId);
+    const qs = params.toString();
+    return request(`/experiments/batches/${encodedBatch}${qs ? `?${qs}` : ''}`, { method: 'DELETE' });
   },
 };
