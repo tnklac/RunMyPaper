@@ -84,9 +84,11 @@ def upload_paper_pdf(manifest: Path, paper_id: str, pdf: bytes) -> dict:
     """Parse an uploaded PDF and publish it for one unresolved manifest entry."""
     from fcntl import LOCK_EX, flock
 
+    target_id = paper_id.rsplit("/", 1)[-1]
+
     def read_target():
         entries = json.loads(manifest.read_text(encoding="utf-8"))
-        entry = next((item for item in entries if item["id"].rsplit("/", 1)[-1] == paper_id), None)
+        entry = next((item for item in entries if item["id"].rsplit("/", 1)[-1] == target_id), None)
         if entry is None:
             raise LookupError("Paper not found in this run.")
         if entry["status"] == "parsed":

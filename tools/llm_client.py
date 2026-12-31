@@ -8,7 +8,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 
 _ENV_PATH = Path(__file__).resolve().parents[1] / ".env"
 _OPENAI_MODEL_PREFIXES = ("gpt-", "o1", "o3", "o4", "chatgpt-")
-_OPENAI_REASONING_PREFIXES = ("o1", "o3", "o4", "gpt-5")
+_OPENAI_REASONING_PREFIXES = ("o1", "o3", "o4", "gpt-5", "gpt-6")
 
 
 def is_openai_model(model_name: str) -> bool:
@@ -19,6 +19,13 @@ def is_openai_model(model_name: str) -> bool:
     if normalized.startswith(("google:", "gemini-")):
         return False
     return normalized.startswith(_OPENAI_MODEL_PREFIXES)
+
+
+def is_openai_reasoning_model(model_name: str) -> bool:
+    """Return True if model_name is an OpenAI reasoning model supporting reasoning_effort."""
+    if not is_openai_model(model_name):
+        return False
+    return _strip_provider_prefix(model_name).lower().startswith(_OPENAI_REASONING_PREFIXES)
 
 
 def resolve_model_name(explicit: str | None, env_var: str, default: str) -> str:
@@ -45,12 +52,13 @@ def load_chat_model(
     model_name: str,
     *,
     timeout: float = 120.0,
-    thinking_level: str = "medium",
+    thinking_level: str | None = "medium",
     max_retries: int = 3,
 ):
     """Instantiate a LangChain chat model for Gemini or OpenAI."""
     load_dotenv(_ENV_PATH)
     clean_name = _strip_provider_prefix(model_name)
+    effort = (thinking_level or "").strip().lower() or None
 
     if is_openai_model(model_name):
         try:
@@ -65,13 +73,15 @@ def load_chat_model(
             "timeout": timeout,
             "max_retries": max_retries,
         }
-        if clean_name.lower().startswith(_OPENAI_REASONING_PREFIXES) and thinking_level:
-            kwargs["reasoning_effort"] = thinking_level
+        if clean_name.lower().startswith(_OPENAI_REASONING_PREFIXES) and effort:
+            kwargs["reasoning_effort"] = effort
         return ChatOpenAI(**kwargs)
 
-    return ChatGoogleGenerativeAI(
-        model=clean_name,
-        thinking_level=thinking_level,
-        max_retries=max_retries,
-        timeout=timeout,
-    )
+    gemini_kwargs: dict = {
+        "model": clean_name,
+        "max_retries": max_retries,
+        "timeout": timeout,
+    }
+    if effort in ("low", "medium", "high"):
+        gemini_kwargs["thinking_level"] = effort
+    return ChatGoogleGenerativeAI(**gemini_kwargs)

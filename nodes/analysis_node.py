@@ -260,15 +260,19 @@ def paper_blocks(document: DoclingDocument) -> list[PaperBlock]:
 
 
 def extract_front_matter_code_urls(blocks: list[PaperBlock]) -> list[str]:
-    """Extract repository URLs from page 1 / abstract / intro blocks as fallback."""
+    """Extract repository URLs from page 1 and key non-reference sections as fallback."""
     urls: list[str] = []
     seen: set[str] = set()
     for block in blocks:
-        is_front = (
+        is_candidate = (
             "| page 1 |" in block.text
-            or bool(re.search(r"front matter|abstract|intro", block.section, re.IGNORECASE))
+            or bool(re.search(
+                r"front matter|abstract|intro|conclusion|appendix|reproducib|implementation|availab|broader impact|ethic|code",
+                block.section,
+                re.IGNORECASE,
+            ))
         )
-        if not is_front:
+        if not is_candidate:
             continue
         cleaned = re.sub(r"(https?:)\s+//", r"\1//", block.content)
         for url in extract_code_urls(cleaned):
@@ -622,16 +626,31 @@ def finalize_paper_analysis(
     return {**result, "hardware_options": hardware, "context_truncated": truncated}
 
 
-def analysis_node(parsed_json_path: Path, *, verify_artifacts: bool = True, model_name: str | None = None) -> dict:
+def analysis_node(
+    parsed_json_path: Path,
+    *,
+    verify_artifacts: bool = True,
+    model_name: str | None = None,
+    reasoning_effort: str | None = None,
+) -> dict:
     """Analyze one Docling JSON export using Gemini or OpenAI."""
     prepared = prepare_paper_analysis_input(parsed_json_path)
     resolved_model = resolve_model_name(model_name, "ANALYSIS_MODEL", DEFAULT_GEMINI_MODEL)
-    model = load_chat_model(resolved_model, timeout=DEFAULT_GEMINI_TIMEOUT)
+    model = load_chat_model(
+        resolved_model,
+        timeout=DEFAULT_GEMINI_TIMEOUT,
+        thinking_level=reasoning_effort or "medium",
+    )
     analysis = model.with_structured_output(PaperAnalysis).invoke([
         ("system", ANALYSIS_SYSTEM_PROMPT),
         ("human", prepared["human_payload"]),
     ])
-    return finalize_paper_analysis(analysis, prepared, model=model, verify_artifacts=verify_artifacts)
+    resource_model = load_chat_model(
+        resolved_model,
+        timeout=DEFAULT_GEMINI_TIMEOUT,
+        thinking_level="low",
+    )
+    return finalize_paper_analysis(analysis, prepared, model=resource_model, verify_artifacts=verify_artifacts)
 
 
 def analyze_manifest(
@@ -640,6 +659,7 @@ def analyze_manifest(
     resume: bool = False,
     verify_artifacts: bool = True,
     model_name: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> list[Path]:
     """Analyze available JSON exports and save one report per candidate."""
     entries = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -657,7 +677,12 @@ def analyze_manifest(
             continue
         print(f"Analyzing {paper_label}", file=sys.stderr, flush=True)
         try:
-            report = analysis_node(source, verify_artifacts=verify_artifacts, model_name=model_name)
+            report = analysis_node(
+                source,
+                verify_artifacts=verify_artifacts,
+                model_name=model_name,
+                reasoning_effort=reasoning_effort,
+            )
         except ServerError as exc:
             if exc.code not in (503, 504):
                 raise

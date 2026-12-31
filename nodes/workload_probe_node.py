@@ -78,6 +78,9 @@ def _extract_measured_hardware(raw_report: dict) -> dict | None:
     }
 
 
+KAGGLE_MAX_MINUTES = 540.0  # 9-hour Kaggle GPU session ceiling
+
+
 def normalize_probe(
     raw_report: dict,
     *,
@@ -120,6 +123,12 @@ def normalize_probe(
     sec_per_step = round(max(step_times), 4) if step_times else None
     estimated_full_minutes = round(max(est_minutes), 2) if est_minutes else None
 
+    data_access_raw = raw_report.get("data_access")
+    data_access = str(data_access_raw).strip().lower() if data_access_raw else None
+    model_fidelity_raw = raw_report.get("model_fidelity")
+    model_fidelity = str(model_fidelity_raw).strip().lower() if model_fidelity_raw else None
+    dataset_used = raw_report.get("dataset_used")
+
     if arms:
         arm_statuses = [str(arm.get("status", "")).lower() for arm in arms]
         if any("oom" in s for s in arm_statuses):
@@ -130,12 +139,18 @@ def normalize_probe(
             status = "error"
         elif peak_vram_mb is not None and target_vram_mb is not None and peak_vram_mb > target_vram_mb:
             status = "oom"
+        elif estimated_full_minutes is not None and estimated_full_minutes > KAGGLE_MAX_MINUTES:
+            status = "exceeds_time"
+        elif data_access in ("missing", "restricted"):
+            status = "missing_data"
+        elif model_fidelity == "proxy":
+            status = "likely_fits"
         else:
             status = "fits"
     else:
         status = raw_report.get("status", "error")
 
-    return {
+    normalized: dict = {
         "backend": backend,
         "paper_id": raw_report.get("paper_id"),
         "experiment_id": raw_report.get("experiment_id"),
@@ -149,6 +164,15 @@ def normalize_probe(
         "settings_provenance": raw_report.get("settings_provenance"),
         "source": source,
     }
+    if raw_report.get("experiment"):
+        normalized["probed_experiment"] = raw_report.get("experiment")
+    if dataset_used:
+        normalized["dataset_used"] = dataset_used
+    if data_access:
+        normalized["data_access"] = data_access
+    if model_fidelity:
+        normalized["model_fidelity"] = model_fidelity
+    return normalized
 
 
 def _find_report_json(out_dir: Path, *, files: list[Path] | None = None) -> Path | None:
@@ -411,7 +435,7 @@ def _find_job_report(out_dir: Path) -> Path | None:
     return candidates[0] if candidates else None
 
 
-def _tail_text(text: str, max_chars: int = 800) -> str:
+def _tail_text(text: str, max_chars: int = 4000) -> str:
     stripped = (text or "").strip()
     if len(stripped) <= max_chars:
         return stripped
@@ -471,7 +495,12 @@ def _run_one_job(job: dict, work_root: Path, gpu_queue: queue.Queue | None) -> d
             error = None
         else:
             status = _classify_failure(combined_log)
-            error = _tail_text(proc.stderr or proc.stdout or f"Exited with code {proc.returncode}")
+            err_parts = []
+            if proc.stderr and proc.stderr.strip():
+                err_parts.append(proc.stderr.strip())
+            if proc.stdout and proc.stdout.strip():
+                err_parts.append(proc.stdout.strip())
+            error = _tail_text("\\n".join(err_parts) or f"Exited with code {proc.returncode}")
 
         return {
             "job_id": job_id,
@@ -821,7 +850,9 @@ def apply_probe_to_report(report: dict, probe: dict) -> dict:
 
     if probe_status == "fits":
         fit_status = "fits"
-    elif probe_status == "oom":
+    elif probe_status in ("likely_fits", "missing_data"):
+        fit_status = "likely_fits"
+    elif probe_status in ("oom", "exceeds_time"):
         fit_status = "does_not_fit"
     else:
         fit_status = "unknown"
@@ -832,14 +863,27 @@ def apply_probe_to_report(report: dict, probe: dict) -> dict:
         if gpu_names:
             hw_label = f"{measured.get('gpu_count', len(measured['gpus']))}x {', '.join(gpu_names)}"
 
+    extra_notes: list[str] = []
+    if probe_status == "exceeds_time" and probe.get("estimated_full_minutes") is not None:
+        extra_notes.append(f"Estimated {probe['estimated_full_minutes'] / 60.0:.1f}h exceeds Kaggle 9h ceiling.")
+    if probe_status == "missing_data":
+        ds = probe.get("dataset_used") or "real dataset"
+        extra_notes.append(f"Dataset '{ds}' is {probe.get('data_access') or 'missing'} on Kaggle.")
+    if probe.get("model_fidelity") == "proxy":
+        extra_notes.append("Measured on proxy model (not official repo architecture).")
+
     if peak_mb is not None:
         peak_gb = peak_mb / 1024.0
         target_str = f" vs {target_vram_gb} GB target" if target_vram_gb is not None else ""
         bottleneck = (
             f"Measured pilot on {hw_label}: peak VRAM {peak_mb:.1f} MB/GPU ({peak_gb:.2f} GB){target_str}."
         )
+        if extra_notes:
+            bottleneck = f"{bottleneck} {' '.join(extra_notes)}"
     else:
         bottleneck = f"Measured pilot on {hw_label} ended with status '{probe_status}'."
+        if extra_notes:
+            bottleneck = f"{bottleneck} {' '.join(extra_notes)}"
 
     fits = experiment.setdefault("hardware_fit", [])
     existing_fit = next((f for f in fits if f.get("hardware", "").casefold() == target_device.casefold()), None)

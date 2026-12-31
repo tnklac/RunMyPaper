@@ -20,15 +20,21 @@ from nodes.experiment_runner_node import (
     GeneratedExperimentScript,
     _collect_job_error_log,
     build_optimized_experiment_runner,
+    experiment_system_prompt,
+    load_smoke_context,
     select_experiment_subset,
 )
 from nodes.probe_codegen_node import (
+    REPAIR_GUIDANCE,
     _first_github_code_url,
     _validate_python_syntax,
+    append_repair_history,
+    build_repair_payload,
     fetch_github_repo_context,
+    save_script_meta,
 )
 from nodes.reproduction_plan_node import reproduction_plan
-from tools.llm_client import is_openai_model, resolve_model_name
+from tools.llm_client import is_openai_model, is_openai_reasoning_model, resolve_model_name
 
 EXPERIMENT_BATCH_STATE_FILENAME = "experiment_batches.json"
 
@@ -76,6 +82,23 @@ def _find_experiment_batch_record(bundle_dir: Path, batch_id: str) -> dict:
     raise ValueError(f"Experiment batch not found: {batch_id}")
 
 
+_ACTIVE_BATCH_STATUSES = {
+    "queued", "queue", "pending", "waiting", "running",
+    "in_progress", "validating", "finalizing", "submitted",
+}
+
+
+def delete_experiment_batch(bundle_dir: Path, batch_id: str) -> dict:
+    bundle_path = Path(bundle_dir)
+    record = _find_experiment_batch_record(bundle_path, batch_id)
+    status = str(record.get("status") or "").lower().strip()
+    if status in _ACTIVE_BATCH_STATUSES:
+        raise RuntimeError(f"Cannot delete active experiment batch {batch_id} (status={status}).")
+    remaining = [item for item in list_experiment_batches(bundle_path) if item.get("batch_id") != batch_id]
+    _save_experiment_batches(bundle_path, remaining)
+    return record
+
+
 def _submit_structured_batch(
     *,
     items: list[dict],
@@ -83,6 +106,7 @@ def _submit_structured_batch(
     resolved_model: str,
     display_name: str,
     metadata: dict,
+    reasoning_effort: str | None = None,
 ) -> tuple[str, str, str, str, dict]:
     provider = "openai" if is_openai_model(resolved_model) else "gemini"
     if provider == "openai":
@@ -107,7 +131,10 @@ def _submit_structured_batch(
                     },
                 },
             }
-            if not resolved_model.lower().startswith(("o1", "o3", "o4", "gpt-5")):
+            if is_openai_reasoning_model(resolved_model):
+                if reasoning_effort:
+                    body["reasoning_effort"] = reasoning_effort
+            else:
                 body["temperature"] = 0
             lines.append(json.dumps({
                 "custom_id": item["custom_id"],
@@ -173,7 +200,9 @@ def submit_experiment_build_batch(
     max_parallel_gpus: int = 2,
     per_job_timeout_sec: int = 3600,
     optimize_order: bool = False,
+    run_mode: str = "real",
     model_name: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict:
     """Submit experiment script generation for selected experiments to OpenAI or Gemini Batch API."""
     selected = select_experiment_subset(report, experiment_ids)
@@ -195,11 +224,13 @@ def submit_experiment_build_batch(
         chosen = candidates_by_id.get(exp_id) or {}
         code_url = _first_github_code_url(chosen) or exp.get("code_url")
         proposals = chosen.get("proposals") or []
-        payload = {
+        smoke_ctx = load_smoke_context(out_path, exp_id) if run_mode == "real" else None
+        payload: dict = {
             "paper_id": report.get("paper_id") or plan.get("paper_id"),
             "title": report.get("title") or plan.get("title"),
             "experiment_id": exp_id,
             "experiment": chosen.get("experiment"),
+            "run_mode": run_mode,
             "code_url": code_url,
             "proposal": proposals[0] if proposals else None,
             "required_runs": chosen.get("required_runs", []),
@@ -207,7 +238,18 @@ def submit_experiment_build_batch(
             "missing_information": chosen.get("missing_information", []),
             "repo_context": repo_context,
         }
+        if smoke_ctx:
+            payload["smoke_test_context"] = smoke_ctx
         script_name = f"{idx}_{exp_id}.py"
+        save_script_meta(
+            scripts_dir / script_name,
+            paper_id=payload["paper_id"],
+            experiment_id=exp_id,
+            code_url=code_url,
+            repo_context=repo_context,
+            run_mode=run_mode,
+            smoke_test_context=smoke_ctx,
+        )
         items.append({
             "custom_id": exp_id,
             "human_payload": json.dumps(payload, ensure_ascii=False),
@@ -225,15 +267,17 @@ def submit_experiment_build_batch(
     resolved_model = resolve_model_name(model_name, "CODEGEN_MODEL", DEFAULT_GEMINI_MODEL)
     provider, batch_id, status, raw_status, extra = _submit_structured_batch(
         items=items,
-        system_prompt=EXPERIMENT_SYSTEM_PROMPT,
+        system_prompt=experiment_system_prompt(run_mode),
         resolved_model=resolved_model,
-        display_name=f"runmypaper-exp-{out_path.name}",
-        metadata={"kind": "experiment_build", "out_dir": out_path.name},
+        display_name=f"runmypaper-exp-{run_mode}-{out_path.name}",
+        metadata={"kind": "experiment_build", "run_mode": run_mode, "out_dir": out_path.name},
+        reasoning_effort=reasoning_effort,
     )
 
     record = {
         "batch_id": batch_id,
         "kind": "experiment_build",
+        "run_mode": run_mode,
         "provider": provider,
         "model": resolved_model,
         "status": status,
@@ -265,6 +309,7 @@ def submit_experiment_repair_batch(
     only_failed: bool = True,
     backend: str = "export_only",
     model_name: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict:
     """Submit repair requests for failed experiment jobs to OpenAI or Gemini Batch API."""
     bundle_path = Path(bundle_dir)
@@ -298,12 +343,11 @@ def submit_experiment_repair_batch(
             raise ValueError(f"Cannot locate script for failed job {exp_id!r}")
         existing_script = script_path.read_text(encoding="utf-8")
         tail_log = _collect_job_error_log(job)[-6000:]
+        repair_payload = build_repair_payload(script_path, existing_script, tail_log)
+        append_repair_history(script_path, tail_log)
         items.append({
             "custom_id": exp_id,
-            "human_payload": json.dumps(
-                {"existing_script": existing_script, "error_log_tail": tail_log},
-                ensure_ascii=False,
-            ),
+            "human_payload": json.dumps(repair_payload, ensure_ascii=False),
         })
         targets_meta.append({
             "experiment_id": exp_id,
@@ -316,21 +360,21 @@ def submit_experiment_repair_batch(
         })
 
     resolved_model = resolve_model_name(model_name, "CODEGEN_MODEL", DEFAULT_GEMINI_MODEL)
-    system_prompt = (
-        EXPERIMENT_SYSTEM_PROMPT
-        + "\nFix the failing experiment script based on the provided error log while preserving all experiment_result.json requirements."
-    )
+    run_mode = str(manifest.get("run_mode") or "real")
+    system_prompt = experiment_system_prompt(run_mode) + REPAIR_GUIDANCE
     provider, batch_id, status, raw_status, extra = _submit_structured_batch(
         items=items,
         system_prompt=system_prompt,
         resolved_model=resolved_model,
         display_name=f"runmypaper-exp-repair-{bundle_path.name}",
-        metadata={"kind": "experiment_repair", "out_dir": bundle_path.name},
+        metadata={"kind": "experiment_repair", "run_mode": run_mode, "out_dir": bundle_path.name},
+        reasoning_effort=reasoning_effort,
     )
 
     record = {
         "batch_id": batch_id,
         "kind": "experiment_repair",
+        "run_mode": run_mode,
         "provider": provider,
         "model": resolved_model,
         "status": status,
@@ -515,6 +559,7 @@ def import_experiment_batch(bundle_dir: Path | str, batch_id: str) -> dict:
                 "title": record.get("title"),
                 "runner_script": str(runner_path),
                 "out_dir": str(bundle_path),
+                "run_mode": record.get("run_mode", "real"),
                 "optimize_order": bool(record.get("optimize_order", False)),
                 "max_parallel_gpus": int(record.get("max_parallel_gpus", 2)),
                 "selected_experiments": [j["experiment_id"] for j in manifest_jobs],

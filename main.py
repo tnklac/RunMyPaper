@@ -92,6 +92,7 @@ class CreatePaperRunRequest(BaseModel):
 class AnalyzeRunRequest(BaseModel):
     resume: bool = True
     model: str | None = None
+    reasoning_effort: str | None = None
 
 
 class GenerateProbeRequest(BaseModel):
@@ -101,6 +102,7 @@ class GenerateProbeRequest(BaseModel):
     epochs: int = 1
     max_steps: int = 20
     model: str | None = None
+    reasoning_effort: str | None = None
 
 
 class BatchProbeRequest(BaseModel):
@@ -120,6 +122,7 @@ class AutoProbeRequest(BaseModel):
     backend: Literal["kaggle", "export_only", "local"] = "kaggle"
     parallel_single_gpu: bool = True
     model: str | None = None
+    reasoning_effort: str | None = None
     kaggle_token: str | None = None
     out_dir: str = "experiments/probes/auto_batch"
     run_id: str | None = None
@@ -142,11 +145,15 @@ class BuildExperimentsRequest(BaseModel):
     out_dir: str = "experiments_bundle"
     optimize_order: bool = False
     max_parallel_gpus: int = 2
+    run_mode: Literal["smoke", "real"] = "real"
     model: str | None = None
+    reasoning_effort: str | None = None
     backend: Literal["export_only", "local", "kaggle"] = "export_only"
     kaggle_user: str | None = None
     kaggle_slug: str | None = None
     kaggle_token: str | None = None
+    run_id: str | None = None
+    wait: bool | None = None
 
 
 class RepairExperimentsRequest(BaseModel):
@@ -155,10 +162,13 @@ class RepairExperimentsRequest(BaseModel):
     only_failed: bool = True
     experiment_ids: list[str] | None = None
     model: str | None = None
+    reasoning_effort: str | None = None
     backend: Literal["export_only", "local", "kaggle"] = "export_only"
     kaggle_user: str | None = None
     kaggle_slug: str | None = None
     kaggle_token: str | None = None
+    run_id: str | None = None
+    wait: bool | None = None
 
 
 @app.get("/papers/topics")
@@ -292,7 +302,12 @@ def analyze_paper_run(run_id: str, request: AnalyzeRunRequest = Body(default_fac
 
     manifest = run_manifest(run_id)
     try:
-        outputs = analyze_manifest(manifest, resume=request.resume, model_name=request.model)
+        outputs = analyze_manifest(
+            manifest,
+            resume=request.resume,
+            model_name=request.model,
+            **({"reasoning_effort": request.reasoning_effort} if request.reasoning_effort else {}),
+        )
     except Exception as exc:
         _raise_pipeline_http_error(exc)
     return {
@@ -321,7 +336,12 @@ def submit_paper_run_analysis_batch(
 
     manifest = run_manifest(run_id)
     try:
-        batch = submit_analysis_batch(manifest, resume=request.resume, model_name=request.model)
+        batch = submit_analysis_batch(
+            manifest,
+            resume=request.resume,
+            model_name=request.model,
+            **({"reasoning_effort": request.reasoning_effort} if request.reasoning_effort else {}),
+        )
     except Exception as exc:
         _raise_pipeline_http_error(exc)
     return {
@@ -345,6 +365,20 @@ def check_paper_run_analysis_batch(run_id: str, batch_id: str) -> dict:
         "run_id": run_id,
         "batch": batch,
     }
+
+
+@app.delete("/papers/runs/{run_id}/analysis-batches/{batch_id:path}")
+def delete_paper_run_analysis_batch(run_id: str, batch_id: str) -> dict:
+    from nodes.batch_analysis_node import delete_analysis_batch
+
+    manifest = run_manifest(run_id)
+    try:
+        deleted = delete_analysis_batch(manifest, batch_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"run_id": run_id, "deleted": deleted}
 
 
 @app.post("/papers/runs/{run_id}/analysis-batches/{batch_id:path}/import")
@@ -423,6 +457,7 @@ def generate_probe(request: GenerateProbeRequest) -> dict:
             epochs=request.epochs,
             max_steps=request.max_steps,
             model_name=request.model,
+            **({"reasoning_effort": request.reasoning_effort} if request.reasoning_effort else {}),
         )
     except Exception as exc:
         _raise_pipeline_http_error(exc)
@@ -471,6 +506,7 @@ def run_probes_auto(request: AutoProbeRequest) -> dict:
                 epochs=request.epochs,
                 max_steps=request.max_steps,
                 model_name=request.model,
+                **({"reasoning_effort": request.reasoning_effort} if request.reasoning_effort else {}),
             )
         except ValueError as exc:
             skipped.append({"report_path": raw_path, "reason": str(exc)})
@@ -516,6 +552,8 @@ def run_probes_auto(request: AutoProbeRequest) -> dict:
             "slug": slug,
             "url": batch_result.get("url"),
             "kind": "probe_batch",
+            "source_kind": "run_now",
+            "source_model": request.model,
             "report_paths": request.report_paths,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "imported": False,
@@ -573,6 +611,7 @@ def run_probes_auto_batch(request: AutoProbeRequest) -> dict:
             backend=request.backend,
             parallel_single_gpu=request.parallel_single_gpu,
             model_name=request.model,
+            **({"reasoning_effort": request.reasoning_effort} if request.reasoning_effort else {}),
         )
     except Exception as exc:
         _raise_pipeline_http_error(exc)
@@ -601,6 +640,36 @@ def check_probe_batch(
         "run_id": run_id,
         "batch": batch,
     }
+
+
+@app.delete("/probes/batches/{batch_id:path}")
+def delete_probe_batch(
+    batch_id: str,
+    run_id: str | None = None,
+    out_dir: str = "experiments/probes/auto_batch",
+) -> dict:
+    from nodes.batch_probe_node import delete_probe_codegen_batch
+
+    if run_id:
+        linked = [
+            s.get("ref")
+            for s in _load_run_kaggle_sessions(run_id)
+            if isinstance(s, dict) and s.get("source_batch_id") == batch_id
+        ]
+        if linked:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot delete batch job while linked Kaggle runs exist. Delete linked Kaggle runs first.",
+            )
+
+    state_dir = _resolve_probe_batch_state_dir(run_id, out_dir)
+    try:
+        deleted = delete_probe_codegen_batch(state_dir, batch_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"run_id": run_id, "deleted": deleted}
 
 
 @app.post("/probes/batches/{batch_id:path}/import")
@@ -661,6 +730,9 @@ def import_probe_batch(
                 "slug": slug,
                 "url": batch_run_result.get("url"),
                 "kind": "probe_batch",
+                "source_batch_id": batch_id,
+                "source_model": batch_record.get("model"),
+                "source_kind": batch_record.get("kind") or "probe_codegen",
                 "report_paths": report_paths,
                 "created_at": datetime.now(timezone.utc).isoformat(),
                 "imported": False,
@@ -691,23 +763,47 @@ class RepairProbesRequest(BaseModel):
     out_dir: str = "experiments/probes/auto_batch"
     script_names: list[str] | None = None
     model: str | None = None
+    reasoning_effort: str | None = None
     repush: bool = True
     kaggle_token: str | None = None
 
 
-def _find_latest_probe_batch_report(run_id: str | None, out_dir: Path) -> Path | None:
+def _list_probe_batch_reports(run_id: str | None, out_dir: Path) -> list[Path]:
+    found: list[Path] = []
+    seen: set[Path] = set()
     if run_id:
-        imports_dir = run_manifest(run_id).parent / "kaggle_probe_imports"
+        run_dir = run_manifest(run_id).parent
+        imports_dir = run_dir / "kaggle_probe_imports"
+        sessions_path = run_dir / "kaggle_sessions.json"
+        active_slugs: set[str] | None = None
+        if sessions_path.is_file():
+            active_slugs = {
+                str(s.get("slug") or "").strip()
+                for s in _load_run_kaggle_sessions(run_id)
+                if isinstance(s, dict) and s.get("slug")
+            }
         if imports_dir.is_dir():
             candidates = sorted(
                 (p for p in imports_dir.rglob("batch_probe_report.json") if p.is_file()),
                 key=lambda p: p.stat().st_mtime,
                 reverse=True,
             )
-            if candidates:
-                return candidates[0]
+            for p in candidates:
+                if active_slugs is not None and p.parent.name not in active_slugs:
+                    continue
+                resolved = p.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    found.append(p)
     fallback = out_dir / "batch_probe_report.json"
-    return fallback if fallback.is_file() else None
+    if fallback.is_file() and fallback.resolve() not in seen:
+        found.append(fallback)
+    return found
+
+
+def _find_latest_probe_batch_report(run_id: str | None, out_dir: Path) -> Path | None:
+    reports = _list_probe_batch_reports(run_id, out_dir)
+    return reports[0] if reports else None
 
 
 def _extract_failed_probe_jobs(raw_batch: dict, out_dir: Path) -> list[dict]:
@@ -717,14 +813,15 @@ def _extract_failed_probe_jobs(raw_batch: dict, out_dir: Path) -> list[dict]:
             continue
         raw_report = job.get("raw_report")
         arms = raw_report.get("arms") if isinstance(raw_report, dict) else None
-        has_ok_arm = isinstance(arms, list) and any(
-            isinstance(arm, dict) and arm.get("status") == "ok" for arm in arms
+        has_failed_arm = isinstance(arms, list) and any(
+            isinstance(arm, dict) and str(arm.get("status") or "").lower() not in ("ok", "fits")
+            for arm in arms
         )
         is_failed = (
             str(job.get("status") or "").lower() != "ok"
             or raw_report is None
             or not arms
-            or not has_ok_arm
+            or has_failed_arm
         )
         if not is_failed:
             continue
@@ -736,8 +833,12 @@ def _extract_failed_probe_jobs(raw_batch: dict, out_dir: Path) -> list[dict]:
                 error_parts.append(str(val).strip())
         if isinstance(arms, list):
             for arm in arms:
-                if isinstance(arm, dict) and arm.get("error"):
-                    error_parts.append(str(arm["error"]).strip())
+                if not isinstance(arm, dict):
+                    continue
+                arm_err = arm.get("error") or arm.get("error_message") or arm.get("traceback")
+                if arm_err:
+                    arm_name = arm.get("name") or "arm"
+                    error_parts.append(f"[{arm_name}] {str(arm_err).strip()}")
         error_text = "\n".join(part for part in error_parts if part)
 
         script_name = str(job.get("script") or "").strip()
@@ -749,7 +850,7 @@ def _extract_failed_probe_jobs(raw_batch: dict, out_dir: Path) -> list[dict]:
             "script": job.get("script"),
             "script_path": script_rel,
             "status": job.get("status") or "error",
-            "error": error_text[:600],
+            "error": error_text[:3000],
         })
     return failed
 
@@ -758,6 +859,9 @@ def _push_probe_runner_to_kaggle(
     runner_path: Path,
     run_id: str | None,
     kaggle_token: str | None,
+    *,
+    source_kind: str = "repush",
+    source_model: str | None = None,
 ) -> dict:
     from nodes.workload_probe_node import _resolve_saved_ref
     from tools import kaggle_mcp
@@ -788,6 +892,8 @@ def _push_probe_runner_to_kaggle(
             "slug": slug,
             "url": url,
             "kind": "probe_batch",
+            "source_kind": source_kind,
+            "source_model": source_model,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "imported": False,
         })
@@ -819,9 +925,25 @@ def repush_probe_bundle(request: RepushProbeRequest) -> dict:
 def get_failed_probes(
     run_id: str | None = None,
     out_dir: str = "experiments/probes/auto_batch",
+    report_path: str | None = None,
 ) -> dict:
     out_path = _resolve_workspace_path(out_dir)
-    report_file = _find_latest_probe_batch_report(run_id, out_path)
+    all_reports = _list_probe_batch_reports(run_id, out_path)
+    available_reports = [
+        {
+            "report_path": _to_workspace_relative(p),
+            "label": p.parent.name,
+        }
+        for p in all_reports
+    ]
+
+    if report_path:
+        report_file = _resolve_workspace_path(report_path)
+        if not report_file.is_file():
+            raise HTTPException(status_code=404, detail=f"Batch probe report not found: {report_path}")
+    else:
+        report_file = all_reports[0] if all_reports else None
+
     if report_file is None:
         return {
             "run_id": run_id,
@@ -829,6 +951,7 @@ def get_failed_probes(
             "exists": False,
             "total_jobs": 0,
             "failed_jobs": [],
+            "available_reports": available_reports,
         }
 
     raw_batch = _read_json_file(report_file)
@@ -840,6 +963,7 @@ def get_failed_probes(
         "exists": True,
         "total_jobs": len(jobs),
         "failed_jobs": failed_jobs,
+        "available_reports": available_reports,
     }
 
 
@@ -881,6 +1005,7 @@ def repair_probes_batch(request: RepairProbesRequest) -> dict:
             run_id=request.run_id,
             backend="kaggle" if request.repush else "export_only",
             model_name=request.model,
+            **({"reasoning_effort": request.reasoning_effort} if request.reasoning_effort else {}),
         )
     except Exception as exc:
         _raise_pipeline_http_error(exc)
@@ -925,7 +1050,12 @@ def repair_probes(request: RepairProbesRequest) -> dict:
             skipped.append({"script": job.get("script"), "reason": "script file not found"})
             continue
         try:
-            repair_probe_script(script_file, job.get("error") or "", model_name=request.model)
+            repair_probe_script(
+                script_file,
+                job.get("error") or "",
+                model_name=request.model,
+                **({"reasoning_effort": request.reasoning_effort} if request.reasoning_effort else {}),
+            )
         except Exception as exc:
             _raise_pipeline_http_error(exc)
         repaired_script_paths.append(script_file)
@@ -942,7 +1072,13 @@ def repair_probes(request: RepairProbesRequest) -> dict:
         )
         runner_script = _to_workspace_relative(runner_path)
         if request.repush:
-            repush_info = _push_probe_runner_to_kaggle(runner_path, request.run_id, request.kaggle_token)
+            repush_info = _push_probe_runner_to_kaggle(
+                runner_path,
+                request.run_id,
+                request.kaggle_token,
+                source_kind="fix_now",
+                source_model=request.model,
+            )
 
     return {
         "repaired_scripts": repaired_scripts,
@@ -1003,8 +1139,41 @@ def list_run_kaggle_sessions(run_id: str) -> dict:
     return {"run_id": run_id, "sessions": _load_run_kaggle_sessions(run_id)}
 
 
+@app.delete("/papers/runs/{run_id}/kaggle-sessions/{user}/{slug}")
+def delete_run_kaggle_session(run_id: str, user: str, slug: str) -> dict:
+    ref = f"{user}/{slug}"
+    sessions = _load_run_kaggle_sessions(run_id)
+    target = next((s for s in sessions if isinstance(s, dict) and s.get("ref") == ref), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"Kaggle run not found: {ref}")
+
+    status = str(target.get("status") or ("completed" if target.get("imported") else "queued")).lower().strip()
+    if status in {"queued", "queue", "pending", "waiting", "running", "in_progress", "validating", "finalizing", "submitted"}:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot delete active Kaggle run {ref} (status={status}). Check status or wait until finished/cancelled.",
+        )
+
+    remaining = [s for s in sessions if not (isinstance(s, dict) and s.get("ref") == ref)]
+    _save_run_kaggle_sessions(run_id, remaining)
+
+    import shutil
+    for sub in ("kaggle_probe_imports", "kaggle_experiment_imports"):
+        imports_root = (run_manifest(run_id).parent / sub).resolve()
+        import_dir = (imports_root / slug).resolve()
+        if import_dir.parent == imports_root and import_dir.is_dir():
+            shutil.rmtree(import_dir, ignore_errors=True)
+
+    return {"run_id": run_id, "deleted": target}
+
+
 @app.get("/kaggle/sessions/{user}/{slug}")
-def get_kaggle_session(user: str, slug: str, token: str | None = None) -> dict:
+def get_kaggle_session(
+    user: str,
+    slug: str,
+    token: str | None = None,
+    run_id: str | None = None,
+) -> dict:
     from tools import kaggle_mcp
 
     try:
@@ -1012,6 +1181,27 @@ def get_kaggle_session(user: str, slug: str, token: str | None = None) -> dict:
         output_resp = kaggle_mcp.session_output(user, slug, token=token)
     except Exception as exc:
         _raise_pipeline_http_error(exc)
+
+    if run_id:
+        ref = f"{user}/{slug}"
+        raw_status = (
+            status_resp.get("status")
+            if isinstance(status_resp, dict)
+            else str(status_resp)
+        )
+        if raw_status:
+            try:
+                sessions = _load_run_kaggle_sessions(run_id)
+                updated = False
+                for entry in sessions:
+                    if isinstance(entry, dict) and entry.get("ref") == ref:
+                        entry["status"] = str(raw_status).lower()
+                        entry["status_updated_at"] = datetime.now(timezone.utc).isoformat()
+                        updated = True
+                if updated:
+                    _save_run_kaggle_sessions(run_id, sessions)
+            except HTTPException:
+                pass
 
     log_text = output_resp.get("log") or ""
     log_tail = "\n".join(log_text.splitlines()[-40:])
@@ -1138,6 +1328,85 @@ def list_experiments_endpoint(report_path: str) -> dict:
     }
 
 
+def _record_experiment_kaggle_session(
+    run_id: str | None,
+    run_result: dict | None,
+    *,
+    bundle_dir: Path,
+    source_batch_id: str | None = None,
+    source_model: str | None = None,
+    source_kind: str = "build_now",
+    run_mode: str = "real",
+) -> None:
+    if not run_id or not isinstance(run_result, dict):
+        return
+    source = str(run_result.get("source") or "").strip().strip("/")
+    if "/" not in source:
+        return
+    user, slug = source.split("/", 1)
+    sessions = [s for s in _load_run_kaggle_sessions(run_id) if s.get("ref") != source]
+    entry: dict = {
+        "ref": source,
+        "user": user,
+        "slug": slug,
+        "url": run_result.get("url"),
+        "kind": "experiment_bundle",
+        "bundle_dir": _to_workspace_relative(bundle_dir),
+        "run_mode": run_mode,
+        "source_kind": source_kind,
+        "source_model": source_model,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "imported": False,
+    }
+    if source_batch_id:
+        entry["source_batch_id"] = source_batch_id
+    sessions.insert(0, entry)
+    _save_run_kaggle_sessions(run_id, sessions)
+
+
+def _list_experiment_reports(run_id: str | None, bundle_path: Path) -> list[Path]:
+    found: list[Path] = []
+    seen: set[Path] = set()
+    if run_id:
+        run_dir = run_manifest(run_id).parent
+        imports_dir = run_dir / "kaggle_experiment_imports"
+        sessions_path = run_dir / "kaggle_sessions.json"
+        active_slugs: set[str] | None = None
+        if sessions_path.is_file():
+            active_slugs = {
+                str(s.get("slug") or "").strip()
+                for s in _load_run_kaggle_sessions(run_id)
+                if isinstance(s, dict) and s.get("kind") == "experiment_bundle" and s.get("slug")
+            }
+        if imports_dir.is_dir():
+            candidates = sorted(
+                (p for p in imports_dir.rglob("experiments_report.json") if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for p in candidates:
+                if active_slugs is not None and p.parent.name not in active_slugs:
+                    continue
+                resolved = p.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    found.append(p)
+    direct = bundle_path / "experiments_report.json"
+    if direct.is_file() and direct.resolve() not in seen:
+        seen.add(direct.resolve())
+        found.append(direct)
+    if bundle_path.is_dir():
+        for p in sorted(
+            (q for q in bundle_path.glob("kaggle_output*/experiments_report.json") if q.is_file()),
+            key=lambda q: q.stat().st_mtime,
+            reverse=True,
+        ):
+            if p.resolve() not in seen:
+                seen.add(p.resolve())
+                found.append(p)
+    return found
+
+
 @app.post("/experiments/build")
 def build_experiments_endpoint(request: BuildExperimentsRequest) -> dict:
     from nodes.experiment_runner_node import build_paper_experiment_bundle, run_experiment_bundle
@@ -1153,37 +1422,67 @@ def build_experiments_endpoint(request: BuildExperimentsRequest) -> dict:
             out_dir=out_dir,
             max_parallel_gpus=request.max_parallel_gpus,
             optimize_order=request.optimize_order,
+            **({"run_mode": request.run_mode} if request.run_mode != "real" else {}),
             model_name=request.model,
+            **({"reasoning_effort": request.reasoning_effort} if request.reasoning_effort else {}),
         )
         payload: dict = {"manifest": manifest}
         if request.backend != "export_only":
-            payload["run"] = run_experiment_bundle(
+            effective_wait = (
+                False
+                if (request.wait is None and request.backend == "kaggle")
+                else bool(True if request.wait is None else request.wait)
+            )
+            run_kwargs: dict = {
+                "out_dir": out_dir,
+                "kaggle_user": request.kaggle_user,
+                "slug": request.kaggle_slug,
+                "token": request.kaggle_token,
+            }
+            if request.backend == "kaggle":
+                run_kwargs["wait"] = effective_wait
+            run_result = run_experiment_bundle(
                 manifest["runner_script"],
                 request.backend,
-                out_dir=out_dir,
-                kaggle_user=request.kaggle_user,
-                slug=request.kaggle_slug,
-                token=request.kaggle_token,
+                **run_kwargs,
             )
+            payload["run"] = run_result
+            if request.backend == "kaggle":
+                _record_experiment_kaggle_session(
+                    request.run_id,
+                    run_result,
+                    bundle_dir=out_dir,
+                    source_model=request.model,
+                    source_kind="build_now",
+                    run_mode=request.run_mode,
+                )
         return payload
     except Exception as exc:
         _raise_pipeline_http_error(exc)
 
 
 @app.get("/experiments/bundle-status")
-def get_experiment_bundle_status(bundle_dir: str) -> dict:
+def get_experiment_bundle_status(
+    bundle_dir: str,
+    run_id: str | None = None,
+    report_path: str | None = None,
+) -> dict:
     bundle_path = _resolve_workspace_path(bundle_dir)
-    report_file: Path | None = None
-    direct = bundle_path / "experiments_report.json"
-    if direct.is_file():
-        report_file = direct
-    elif bundle_path.is_dir():
-        candidates = [
-            p for p in bundle_path.glob("kaggle_output*/experiments_report.json")
-            if p.is_file()
-        ]
-        if candidates:
-            report_file = max(candidates, key=lambda p: p.stat().st_mtime)
+    all_reports = _list_experiment_reports(run_id, bundle_path)
+    available_reports = [
+        {
+            "report_path": _to_workspace_relative(p),
+            "label": p.parent.name,
+        }
+        for p in all_reports
+    ]
+
+    if report_path:
+        report_file = _resolve_workspace_path(report_path)
+        if not report_file.is_file():
+            raise HTTPException(status_code=404, detail=f"Experiments report not found: {report_path}")
+    else:
+        report_file = all_reports[0] if all_reports else None
 
     if report_file is None:
         return {
@@ -1192,6 +1491,7 @@ def get_experiment_bundle_status(bundle_dir: str) -> dict:
             "exists": False,
             "jobs": [],
             "failed_jobs": [],
+            "available_reports": available_reports,
         }
 
     report = _read_json_file(report_file)
@@ -1204,6 +1504,7 @@ def get_experiment_bundle_status(bundle_dir: str) -> dict:
         "total_elapsed_sec": report.get("total_elapsed_sec") if isinstance(report, dict) else None,
         "jobs": jobs,
         "failed_jobs": failed_jobs,
+        "available_reports": available_reports,
     }
 
 
@@ -1225,28 +1526,164 @@ def repair_experiments_endpoint(request: RepairExperimentsRequest) -> dict:
             only_failed=request.only_failed,
             target_experiment_ids=request.experiment_ids,
             model_name=request.model,
+            **({"reasoning_effort": request.reasoning_effort} if request.reasoning_effort else {}),
         )
         payload: dict = {"repair": repair}
         if request.backend != "export_only" and repair.get("repaired_experiment_ids"):
-            payload["run"] = run_experiment_bundle(
+            effective_wait = (
+                False
+                if (request.wait is None and request.backend == "kaggle")
+                else bool(True if request.wait is None else request.wait)
+            )
+            run_kwargs: dict = {
+                "out_dir": bundle_dir,
+                "kaggle_user": request.kaggle_user,
+                "slug": request.kaggle_slug,
+                "token": request.kaggle_token,
+            }
+            if request.backend == "kaggle":
+                run_kwargs["wait"] = effective_wait
+            run_result = run_experiment_bundle(
                 repair["runner_script"],
                 request.backend,
-                out_dir=bundle_dir,
-                kaggle_user=request.kaggle_user,
-                slug=request.kaggle_slug,
-                token=request.kaggle_token,
+                **run_kwargs,
             )
+            payload["run"] = run_result
+            if request.backend == "kaggle":
+                _record_experiment_kaggle_session(
+                    request.run_id,
+                    run_result,
+                    bundle_dir=bundle_dir,
+                    source_model=request.model,
+                    source_kind="fix_now",
+                )
         return payload
     except Exception as exc:
         _raise_pipeline_http_error(exc)
 
 
+class RepushExperimentRequest(BaseModel):
+    bundle_dir: str = "experiments/runner_bundle"
+    run_id: str | None = None
+    kaggle_token: str | None = None
+
+
+@app.post("/experiments/repush")
+def repush_experiment_bundle(request: RepushExperimentRequest) -> dict:
+    from nodes.experiment_runner_node import run_experiment_bundle
+
+    bundle_path = _resolve_workspace_path(request.bundle_dir)
+    runner_path = bundle_path / "run_experiments.py"
+    if not runner_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=f"No saved run_experiments.py found at {_to_workspace_relative(runner_path)}. Build experiments once first.",
+        )
+    try:
+        run_result = run_experiment_bundle(
+            runner_path,
+            "kaggle",
+            out_dir=bundle_path,
+            token=request.kaggle_token,
+            wait=False,
+        )
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+    _record_experiment_kaggle_session(
+        request.run_id,
+        run_result,
+        bundle_dir=bundle_path,
+        source_kind="repush",
+    )
+    return run_result
+
+
+@app.post("/experiments/kaggle-sessions/{user}/{slug}/import")
+def import_experiment_kaggle_session(
+    user: str,
+    slug: str,
+    request: ImportKaggleSessionRequest,
+) -> dict:
+    from tools import kaggle_mcp
+
+    run_dir = run_manifest(request.run_id).parent
+    try:
+        status_resp = kaggle_mcp.session_status(user, slug, token=request.token)
+        output_resp = kaggle_mcp.session_output(user, slug, token=request.token)
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+
+    files = output_resp.get("files") or []
+    target_entry = None
+    for entry in files:
+        if not isinstance(entry, dict):
+            continue
+        entry_name = Path(str(entry.get("file_name") or entry.get("fileName") or "")).name
+        if entry_name == "experiments_report.json" and entry.get("url"):
+            target_entry = entry
+            break
+
+    if target_entry is None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Session {user}/{slug} has no experiments_report.json yet (status={status_resp.get('status') or 'QUEUED/RUNNING'}).",
+        )
+
+    dest_dir = run_dir / "kaggle_experiment_imports" / slug
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = dest_dir / "experiments_report.json"
+    try:
+        kaggle_mcp.download(target_entry["url"], dest_path)
+    except Exception as exc:
+        _raise_pipeline_http_error(exc)
+
+    raw = _read_json_file(dest_path)
+    jobs = raw.get("jobs") or [] if isinstance(raw, dict) else []
+    failed_jobs = [j for j in jobs if isinstance(j, dict) and j.get("status") != "ok"]
+
+    source = f"{user}/{slug}"
+    sessions = _load_run_kaggle_sessions(request.run_id)
+    updated_sessions = False
+    session_bundle_dir = None
+    for entry in sessions:
+        if isinstance(entry, dict) and entry.get("ref") == source:
+            entry["imported"] = True
+            entry["status"] = "completed"
+            entry["imported_at"] = datetime.now(timezone.utc).isoformat()
+            entry["report_path"] = _to_workspace_relative(dest_path)
+            session_bundle_dir = entry.get("bundle_dir")
+            updated_sessions = True
+    if updated_sessions:
+        _save_run_kaggle_sessions(request.run_id, sessions)
+
+    # Persist smoke/error findings into bundle_dir/smoke_context.json so Full Run learns from them
+    from nodes.experiment_runner_node import record_smoke_results
+    resolved_bundle = (
+        _resolve_workspace_path(session_bundle_dir)
+        if session_bundle_dir
+        else _resolve_workspace_path(f"experiments/runs/{request.run_id}")
+    )
+    if isinstance(raw, dict):
+        record_smoke_results(resolved_bundle, raw)
+
+    return {
+        "run_id": request.run_id,
+        "source": source,
+        "report_path": _to_workspace_relative(dest_path),
+        "total_jobs": len(jobs),
+        "failed_count": len(failed_jobs),
+        "jobs": jobs,
+    }
+
+
 class ImportExperimentBatchRequest(BaseModel):
     bundle_dir: str = "experiments/runner_bundle"
+    run_id: str | None = None
     backend: Literal["export_only", "local", "kaggle"] | None = None
     kaggle_user: str | None = None
     kaggle_slug: str | None = None
     kaggle_token: str | None = None
+    wait: bool | None = None
     run_after_import: bool = True
 
 
@@ -1276,7 +1713,9 @@ def build_experiments_batch_endpoint(request: BuildExperimentsRequest) -> dict:
             backend=request.backend,
             max_parallel_gpus=request.max_parallel_gpus,
             optimize_order=request.optimize_order,
+            run_mode=request.run_mode,
             model_name=request.model,
+            **({"reasoning_effort": request.reasoning_effort} if request.reasoning_effort else {}),
         )
     except Exception as exc:
         _raise_pipeline_http_error(exc)
@@ -1302,6 +1741,7 @@ def repair_experiments_batch_endpoint(request: RepairExperimentsRequest) -> dict
             only_failed=request.only_failed,
             backend=request.backend,
             model_name=request.model,
+            **({"reasoning_effort": request.reasoning_effort} if request.reasoning_effort else {}),
         )
     except Exception as exc:
         _raise_pipeline_http_error(exc)
@@ -1323,6 +1763,36 @@ def check_experiment_batch_endpoint(
     except Exception as exc:
         _raise_pipeline_http_error(exc)
     return {"batch": batch}
+
+
+@app.delete("/experiments/batches/{batch_id:path}")
+def delete_experiment_batch_endpoint(
+    batch_id: str,
+    bundle_dir: str = "experiments/runner_bundle",
+    run_id: str | None = None,
+) -> dict:
+    from nodes.batch_experiment_node import delete_experiment_batch
+
+    if run_id:
+        linked = [
+            s.get("ref")
+            for s in _load_run_kaggle_sessions(run_id)
+            if isinstance(s, dict) and s.get("source_batch_id") == batch_id
+        ]
+        if linked:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot delete batch job while linked Kaggle runs exist. Delete linked Kaggle runs first.",
+            )
+
+    bundle_path = _resolve_workspace_path(bundle_dir)
+    try:
+        deleted = delete_experiment_batch(bundle_path, batch_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"deleted": deleted}
 
 
 @app.post("/experiments/batches/{batch_id:path}/import")
@@ -1347,17 +1817,37 @@ def import_experiment_batch_endpoint(
     run_result = None
     effective_backend = request.backend or batch_record.get("backend") or "export_only"
     if request.run_after_import and imported["jobs"] and effective_backend != "export_only":
+        effective_wait = (
+            False
+            if (request.wait is None and effective_backend == "kaggle")
+            else bool(True if request.wait is None else request.wait)
+        )
+        run_kwargs: dict = {
+            "out_dir": bundle_path,
+            "kaggle_user": request.kaggle_user,
+            "slug": request.kaggle_slug,
+            "token": request.kaggle_token,
+        }
+        if effective_backend == "kaggle":
+            run_kwargs["wait"] = effective_wait
         try:
             run_result = run_experiment_bundle(
                 imported["runner_script"],
                 effective_backend,
-                out_dir=bundle_path,
-                kaggle_user=request.kaggle_user,
-                slug=request.kaggle_slug,
-                token=request.kaggle_token,
+                **run_kwargs,
             )
         except Exception as exc:
             _raise_pipeline_http_error(exc)
+        if effective_backend == "kaggle":
+            _record_experiment_kaggle_session(
+                request.run_id,
+                run_result,
+                bundle_dir=bundle_path,
+                source_batch_id=batch_id,
+                source_model=batch_record.get("model"),
+                source_kind=batch_record.get("kind") or "experiment_build",
+                run_mode=str(batch_record.get("run_mode") or "real"),
+            )
 
     return {
         "batch": batch_record,

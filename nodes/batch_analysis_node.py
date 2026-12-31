@@ -20,7 +20,7 @@ from nodes.analysis_node import (
     finalize_paper_analysis,
     prepare_paper_analysis_input,
 )
-from tools.llm_client import is_openai_model, load_chat_model, resolve_model_name
+from tools.llm_client import is_openai_model, is_openai_reasoning_model, load_chat_model, resolve_model_name
 
 BATCH_STATE_FILENAME = "analysis_batches.json"
 
@@ -91,6 +91,22 @@ def _find_batch_record(manifest_path: Path, batch_id: str) -> dict:
     raise ValueError(f"Analysis batch not found: {batch_id}")
 
 
+_ACTIVE_BATCH_STATUSES = {
+    "queued", "queue", "pending", "waiting", "running",
+    "in_progress", "validating", "finalizing", "submitted",
+}
+
+
+def delete_analysis_batch(manifest_path: Path, batch_id: str) -> dict:
+    record = _find_batch_record(manifest_path, batch_id)
+    status = str(record.get("status") or "").lower().strip()
+    if status in _ACTIVE_BATCH_STATUSES:
+        raise RuntimeError(f"Cannot delete active analysis batch {batch_id} (status={status}).")
+    remaining = [item for item in list_analysis_batches(manifest_path) if item.get("batch_id") != batch_id]
+    _save_analysis_batches(manifest_path, remaining)
+    return record
+
+
 def _get_openai_client():
     load_dotenv()
     api_key = os.getenv("OPENAI_API_KEY")
@@ -151,6 +167,7 @@ def submit_analysis_batch(
     *,
     resume: bool = False,
     model_name: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict:
     """Submit all un-analyzed parsed papers in a manifest to OpenAI or Gemini Batch API."""
     entries = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -210,7 +227,10 @@ def submit_analysis_batch(
                     },
                 },
             }
-            if not resolved_model.lower().startswith(("o1", "o3", "o4", "gpt-5")):
+            if is_openai_reasoning_model(resolved_model):
+                if reasoning_effort:
+                    body["reasoning_effort"] = reasoning_effort
+            else:
                 body["temperature"] = 0
             lines.append(json.dumps({
                 "custom_id": source.name,
@@ -407,7 +427,7 @@ def import_analysis_batch(
     model = None
     if extract_resources_pass and pending_files:
         try:
-            model = load_chat_model(record["model"], timeout=DEFAULT_GEMINI_TIMEOUT)
+            model = load_chat_model(record["model"], timeout=DEFAULT_GEMINI_TIMEOUT, thinking_level="low")
         except Exception:
             model = None
 
@@ -431,6 +451,7 @@ def import_analysis_batch(
                 artifact_cache_lock=artifact_cache_lock,
             )
             report["paper_id"] = pf.get("id")
+            report["title"] = pf.get("title")
             report["paper_title"] = pf.get("title")
             report["source_json"] = pf.get("json")
             dest_path = output_dir / out_name

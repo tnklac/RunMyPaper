@@ -13,10 +13,14 @@ from pydantic import BaseModel
 
 from nodes.analysis_node import DEFAULT_GEMINI_MODEL, DEFAULT_GEMINI_TIMEOUT
 from nodes.probe_codegen_node import (
+    REPAIR_GUIDANCE,
     _first_github_code_url,
     _load_gemini_model,
     _validate_python_syntax,
+    append_repair_history,
+    build_repair_payload,
     fetch_github_repo_context,
+    save_script_meta,
 )
 from nodes.reproduction_plan_node import reproduction_plan
 from nodes.workload_probe_node import (
@@ -45,18 +49,120 @@ EXPERIMENT_SYSTEM_PROMPT = """\
 You are an expert ML systems engineer generating a self-contained Python experiment reproduction script for Kaggle 2x NVIDIA T4 (16 GB VRAM per GPU).
 
 Requirements for `script`:
-1. Self-contained single Python file using `argparse` with `--output-dir` (Path, required or defaulted to `./experiment_output`).
-2. Before importing `transformers`, `peft`, or `datasets`, install a Kaggle `torchvision.io.VideoReader` shim so broken torchvision video extensions never crash imports. When importing `peft` without `torchao` quantization, disable incompatible `torchao` availability checks (`peft.import_utils.is_torchao_available = lambda: False` and `peft.tuners.lora.torchao.is_torchao_available = lambda: False`) to avoid Kaggle's preinstalled `torchao 0.10.0` `ImportError`.
+1. Self-contained single Python file using `argparse` with `--output-dir` (Path, required or defaulted to `./experiment_output`). Always `import torch` at the top level of the file (before defining any `torch.nn.Module` subclass), and call `torch.cuda.reset_peak_memory_stats()` without string device arguments (only when `torch.cuda.is_available()`).
+2. Before importing `transformers`, `peft`, or `datasets`, guard against Kaggle's broken `torchvision.io.VideoReader` WITHOUT ever replacing `sys.modules["torchvision.io"]` (which breaks `torchvision.io.image` and `torchvision.datasets`): import `torchvision.io` normally and only attach a dummy `VideoReader` attribute if missing. When importing `peft` without `torchao` quantization, disable incompatible `torchao` availability checks (`peft.import_utils.is_torchao_available = lambda: False` and `peft.tuners.lora.torchao.is_torchao_available = lambda: False`) to avoid Kaggle's preinstalled `torchao 0.10.0` `ImportError`.
 3. If `repo_context` / `code_url` is provided, clone the upstream GitHub repo into a job-private directory (e.g. `Path(args.output_dir) / "repo"` or `tempfile.mkdtemp(prefix="repo_")`) instead of a shared `/tmp/<repo>` path to prevent race conditions when parallel jobs run concurrently on GPU 0 and GPU 1, and add it to `sys.path`. If `code_url` is None (`repo_context` is None), generate a self-contained reproduction script grounded in the paper's `proposal` and `required_runs`.
 4. Always use full Hugging Face dataset IDs with `namespace/name` (e.g. `load_dataset("nyu-mll/glue", "rte")`, never bare `"glue"`, which raises `HfUriError` on newer `huggingface_hub`).
-5. If an optional library not preinstalled on Kaggle (such as `bitsandbytes`) is needed, guard its import and auto-install via `subprocess.run([sys.executable, "-m", "pip", "install", "-q", ...], check=True)`.
+5. If an optional library not preinstalled on Kaggle (such as `bitsandbytes`) is needed, guard its import and auto-install via `subprocess.run([sys.executable, "-m", "pip", "install", "-q", ...], check=True)`. For native CUDA extensions that often fail to compile on Kaggle Python 3.13 (such as `mamba-ssm`, `causal-conv1d`, `natten`, `flash-attn`), catch `subprocess.CalledProcessError` / `ImportError` and fall back cleanly to an equivalent pure-PyTorch implementation so the experiment still runs.
 6. Disable Weights & Biases (`os.environ["WANDB_DISABLED"] = "true"`, `os.environ["WANDB_MODE"] = "disabled"`).
-7. Use `fp16` AMP (`torch.float16`), NEVER `bf16` (T4 Turing GPUs do not support native bf16). When using `fp16` AMP with PyTorch `GradScaler`, always keep model master weights and all `requires_grad=True` parameters in `torch.float32` (`model = model.float()` before PEFT/optimizer) to prevent `ValueError: Attempting to unscale FP16 gradients`.
-8. Wrap execution in `try ... except torch.cuda.OutOfMemoryError:` (and general exception handling) to record `status: "oom"` or `"error"` cleanly, call `torch.cuda.empty_cache()`, and still write `<output_dir>/experiment_result.json`.
-9. Write `<output_dir>/experiment_result.json` with keys: `experiment_id`, `paper_id`, `status` (`"ok"`, `"oom"`, or `"error"`), `metrics` (dict), `peak_vram_mb_per_gpu`, `elapsed_sec`, `settings_used` (dict).
+7. Use `fp16` AMP (`torch.float16`), NEVER `bf16` (T4 Turing GPUs do not support native bf16). When using `fp16` AMP with PyTorch `GradScaler`, always keep model master weights and all `requires_grad=True` parameters in `torch.float32` (`model = model.float()` before PEFT/optimizer) to prevent `ValueError: Attempting to unscale FP16 gradients`. Ensure input tensor dimensions match the model's expected resolution (e.g. 224x224 for ImageNet classification backbones unless the model explicitly accepts dynamic resolution).
+8. Wrap execution in `try ... except torch.cuda.OutOfMemoryError:` (record `status: "oom"`) and `except Exception:` (record `status: "error"` and ALWAYS populate `"error": traceback.format_exc()[-2000:]` in the JSON result), call `torch.cuda.empty_cache()`, and still write `<output_dir>/experiment_result.json`.
+9. Write `<output_dir>/experiment_result.json` with keys: `experiment_id`, `paper_id`, `status` (`"ok"`, `"oom"`, or `"error"` — NEVER set top-level `status` to `"ok"` if any sub-run/variant failed), `error` (string whenever `status != "ok"`, else `null`), `execution_mode` (`"real"`, `"smoke_real"`, or `"smoke_synthetic"`), `dataset_used` (string), `num_train_samples` (int), `epochs_completed` (int), `metrics` (dict), `peak_vram_mb_per_gpu`, `elapsed_sec`, `settings_used` (dict).
 10. Set `gpu_requirement` to `2` only if the experiment explicitly requires multi-GPU / DataParallel / DDP / 2x GPU, otherwise `1`.
-11. Output valid, runnable Python 3.10+ code only in `script` (no markdown fences).
+11. Output valid, runnable Python 3.10+ code using standard ASCII identifiers only in `script` (no markdown fences).
 """
+
+SMOKE_MODE_GUIDANCE = """\
+Execution mode: SMOKE TEST (`smoke`) — comprehensive pre-flight readiness check.
+- Goal: quickly verify end-to-end feasibility (~1 epoch, max 10-20 steps, total runtime under ~2-3 minutes) AND produce an actionable `readiness_report` telling the user what to fix before running `Full Run`.
+- Run and record ALL 4 readiness checks in `<output_dir>/experiment_result.json` under `"readiness_report"`:
+  1. `data`: Attempt to access/download a tiny subset (or metadata/1 batch) of the REAL dataset first. Never silently hide missing data: set `status` to `"ok"` (real dataset accessible), `"missing"` (e.g. ImageNet-1K/COCO/Kinetics not bundled on Kaggle), `"restricted"` (requires HF_TOKEN/login/license), or `"fallback_synthetic"` (fell back to synthetic tensors ONLY to finish the smoke forward/backward check).
+  2. `weights`: Check whether required pretrained checkpoints/weights are downloadable (`"ok"`, `"not_required"`, `"missing"`, or `"restricted"`).
+  3. `code`: Clone the repo and add it to `sys.path` FIRST, then check whether the official cloned repo modules imported and ran cleanly (`"ok_official"`, `"fallback_proxy"`, or `"error"`).
+  4. `compute`: Measure peak VRAM per GPU and step time, extrapolate `estimated_full_hours`, and classify against Kaggle 2x T4 (16 GB/GPU, ~9-12h session cap): `"fits"`, `"tight"`, `"exceeds_vram"`, or `"exceeds_kaggle_time"`.
+- Always include `"readiness_report"` in `<output_dir>/experiment_result.json` with exact structure:
+  `{"ready_for_full_run": "ready"|"needs_action"|"blocked", "checks": {"data": {"status": ..., "detail": ...}, "weights": {"status": ..., "detail": ...}, "code": {"status": ..., "detail": ...}, "compute": {"status": ..., "estimated_full_hours": float|null, "detail": ...}}, "recommended_actions": [list of concise concrete actions for the user]}`.
+- Set `execution_mode` to `"smoke_real"` if using a real dataset subset, or `"smoke_synthetic"` if using synthetic tensors.
+"""
+
+REAL_MODE_GUIDANCE = """\
+Execution mode: FULL REAL EXPERIMENT (`real`).
+- Goal: genuine scientific reproduction on the REAL dataset (via `torchvision.datasets`, Hugging Face `datasets`, or official repo download).
+- NEVER silently substitute synthetic random tensors or a toy proxy model and report `status: "ok"`. If the required real dataset cannot be downloaded/accessed in Kaggle, fail explicitly with `status: "error"` and a clear `"missing_dataset: ..."` error message.
+- Set `execution_mode` to `"real"`, populate `dataset_used`, `num_train_samples`, `epochs_completed`, and real evaluation `metrics`.
+- If `smoke_test_context` is provided in the input, carefully review its `errors` (so you do NOT repeat bugs already hit during smoke testing) and reuse working imports/shims/shapes from `passed_smoke_script` if present.
+"""
+
+SMOKE_CONTEXT_FILENAME = "smoke_context.json"
+
+
+def experiment_system_prompt(run_mode: str = "real") -> str:
+    mode = (run_mode or "real").strip().lower()
+    if mode == "smoke":
+        return EXPERIMENT_SYSTEM_PROMPT + "\n" + SMOKE_MODE_GUIDANCE
+    return EXPERIMENT_SYSTEM_PROMPT + "\n" + REAL_MODE_GUIDANCE
+
+
+def _smoke_context_path(bundle_dir: Path | str) -> Path:
+    return Path(bundle_dir) / SMOKE_CONTEXT_FILENAME
+
+
+def load_all_smoke_contexts(bundle_dir: Path | str) -> dict[str, dict]:
+    path = _smoke_context_path(bundle_dir)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def load_smoke_context(bundle_dir: Path | str, experiment_id: str) -> dict | None:
+    ctx = load_all_smoke_contexts(bundle_dir).get(experiment_id)
+    if not isinstance(ctx, dict):
+        return None
+    if not ctx.get("errors") and not ctx.get("passed_smoke_script"):
+        return None
+    return ctx
+
+
+def record_smoke_results(bundle_dir: Path | str, report: dict) -> dict[str, dict]:
+    """Persist smoke-test errors and verified working scripts per experiment_id for Full Run."""
+    bundle_path = Path(bundle_dir)
+    all_ctx = load_all_smoke_contexts(bundle_path)
+    scripts_dir = bundle_path / "scripts"
+    changed = False
+
+    for job in report.get("jobs") or []:
+        if not isinstance(job, dict):
+            continue
+        exp_id = str(job.get("experiment_id") or "").strip()
+        if not exp_id:
+            continue
+        entry = all_ctx.get(exp_id)
+        if not isinstance(entry, dict):
+            entry = {"errors": [], "passed_smoke_script": None, "last_status": None}
+        status = str(job.get("status") or "error").lower()
+        entry["last_status"] = status
+
+        res_obj = job.get("result")
+        if isinstance(res_obj, dict) and isinstance(res_obj.get("readiness_report"), dict):
+            entry["readiness_report"] = res_obj["readiness_report"]
+
+        if status != "ok":
+            err_log = _collect_job_error_log(job)[-2000:]
+            errors = entry.get("errors") if isinstance(entry.get("errors"), list) else []
+            if err_log and (not errors or errors[-1] != err_log):
+                errors.append(err_log)
+            entry["errors"] = errors[-5:]
+        else:
+            script_name = str(job.get("script") or "").strip()
+            if script_name:
+                script_file = scripts_dir / script_name
+                if script_file.is_file():
+                    entry["passed_smoke_script"] = script_file.read_text(encoding="utf-8")[:15_000]
+
+        all_ctx[exp_id] = entry
+        changed = True
+
+    if changed:
+        bundle_path.mkdir(parents=True, exist_ok=True)
+        _smoke_context_path(bundle_path).write_text(
+            json.dumps(all_ctx, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    return all_ctx
 
 
 def _raw_experiments_by_id(report: dict) -> dict[str, dict]:
@@ -159,7 +265,10 @@ def generate_experiment_script(
     *,
     out_path: Path | str,
     repo_context: dict | None = None,
+    run_mode: str = "real",
+    smoke_test_context: dict | None = None,
     model_name: str | None = None,
+    reasoning_effort: str | None = None,
     timeout: float = DEFAULT_GEMINI_TIMEOUT,
 ) -> dict:
     """Generate and syntax-check a self-contained experiment script for one experiment."""
@@ -175,11 +284,12 @@ def generate_experiment_script(
         repo_context = fetch_github_repo_context(code_url)
 
     proposals = chosen.get("proposals") or []
-    payload = {
+    payload: dict = {
         "paper_id": report.get("paper_id") or plan.get("paper_id"),
         "title": report.get("title") or plan.get("title"),
         "experiment_id": experiment_id,
         "experiment": chosen.get("experiment"),
+        "run_mode": run_mode,
         "code_url": code_url,
         "proposal": proposals[0] if proposals else None,
         "required_runs": chosen.get("required_runs", []),
@@ -187,10 +297,16 @@ def generate_experiment_script(
         "missing_information": chosen.get("missing_information", []),
         "repo_context": repo_context,
     }
+    if run_mode == "real" and smoke_test_context:
+        payload["smoke_test_context"] = smoke_test_context
 
-    model = _load_gemini_model(model_name, timeout)
+    model = (
+        _load_gemini_model(model_name, timeout, reasoning_effort=reasoning_effort)
+        if reasoning_effort is not None
+        else _load_gemini_model(model_name, timeout)
+    )
     generated = model.with_structured_output(GeneratedExperimentScript).invoke([
-        ("system", EXPERIMENT_SYSTEM_PROMPT),
+        ("system", experiment_system_prompt(run_mode)),
         ("human", json.dumps(payload, ensure_ascii=False)),
     ])
 
@@ -198,6 +314,15 @@ def generate_experiment_script(
     _validate_python_syntax(generated.script, str(dest))
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(generated.script, encoding="utf-8")
+    save_script_meta(
+        dest,
+        paper_id=payload["paper_id"],
+        experiment_id=experiment_id,
+        code_url=code_url,
+        repo_context=repo_context,
+        run_mode=run_mode,
+        smoke_test_context=smoke_test_context if run_mode == "real" else None,
+    )
 
     return {
         "script_path": str(dest),
@@ -252,7 +377,7 @@ def _detect_gpu_count() -> int:
     return 0
 
 
-def _tail_text(text: str, max_chars: int = 800) -> str:
+def _tail_text(text: str, max_chars: int = 4000) -> str:
     stripped = (text or "").strip()
     if len(stripped) <= max_chars:
         return stripped
@@ -475,7 +600,9 @@ def build_paper_experiment_bundle(
     max_parallel_gpus: int = 2,
     per_job_timeout_sec: int = 3600,
     optimize_order: bool = False,
+    run_mode: str = "real",
     model_name: str | None = None,
+    reasoning_effort: str | None = None,
     timeout: float = DEFAULT_GEMINI_TIMEOUT,
 ) -> dict:
     """Select an experiment subset, generate scripts, and bundle run_experiments.py."""
@@ -497,12 +624,21 @@ def build_paper_experiment_bundle(
         idx = exp["priority"]
         exp_id = exp["experiment_id"]
         script_path = scripts_dir / f"{idx}_{exp_id}.py"
+        smoke_ctx = load_smoke_context(out_path, exp_id) if run_mode == "real" else None
+        extra_gen_kwargs: dict = {}
+        if generate_fn is None:
+            extra_gen_kwargs["run_mode"] = run_mode
+            if smoke_ctx is not None:
+                extra_gen_kwargs["smoke_test_context"] = smoke_ctx
+            if reasoning_effort is not None:
+                extra_gen_kwargs["reasoning_effort"] = reasoning_effort
         meta = gen(
             report,
             exp_id,
             out_path=script_path,
             repo_context=repo_context,
             model_name=model_name,
+            **extra_gen_kwargs,
             timeout=timeout,
         )
         gpu_req = max(int(exp.get("gpu_requirement", 1)), int(meta.get("gpu_requirement", 1)))
@@ -540,6 +676,7 @@ def build_paper_experiment_bundle(
         "title": report.get("title"),
         "runner_script": str(runner_path),
         "out_dir": str(out_path),
+        "run_mode": run_mode,
         "optimize_order": optimize_order,
         "max_parallel_gpus": max_parallel_gpus,
         "selected_experiments": [exp["experiment_id"] for exp in selected],
@@ -557,21 +694,29 @@ def repair_experiment_script(
     error_log: str,
     *,
     model_name: str | None = None,
+    reasoning_effort: str | None = None,
     timeout: float = DEFAULT_GEMINI_TIMEOUT,
 ) -> dict:
     """Repair an existing experiment script using the tail of an error log."""
     dest = Path(script_path)
     existing_script = dest.read_text(encoding="utf-8")
     tail_log = error_log[-4000:]
+    repair_payload = build_repair_payload(dest, existing_script, tail_log)
+    run_mode = str(repair_payload.get("run_mode") or "real")
 
-    model = _load_gemini_model(model_name, timeout)
+    model = (
+        _load_gemini_model(model_name, timeout, reasoning_effort=reasoning_effort)
+        if reasoning_effort is not None
+        else _load_gemini_model(model_name, timeout)
+    )
     repaired = model.with_structured_output(GeneratedExperimentScript).invoke([
-        ("system", EXPERIMENT_SYSTEM_PROMPT + "\nFix the failing experiment script based on the provided error log while preserving all experiment_result.json requirements."),
-        ("human", json.dumps({"existing_script": existing_script, "error_log_tail": tail_log}, ensure_ascii=False)),
+        ("system", experiment_system_prompt(run_mode) + REPAIR_GUIDANCE),
+        ("human", json.dumps(repair_payload, ensure_ascii=False)),
     ])
 
     _validate_python_syntax(repaired.script, str(dest))
     dest.write_text(repaired.script, encoding="utf-8")
+    append_repair_history(dest, tail_log)
 
     return {
         "script_path": str(dest),
@@ -605,6 +750,7 @@ def repair_experiment_bundle(
     only_failed: bool = True,
     target_experiment_ids: list[str] | None = None,
     model_name: str | None = None,
+    reasoning_effort: str | None = None,
     timeout: float = DEFAULT_GEMINI_TIMEOUT,
 ) -> dict:
     """Repair failed jobs from an experiments_report.json and rebuild run_experiments.py."""
@@ -653,7 +799,17 @@ def repair_experiment_bundle(
             raise ValueError(f"Cannot locate script for failed job {exp_id!r}")
 
         error_log = _collect_job_error_log(job)
-        meta = repair(script_path, error_log, model_name=model_name, timeout=timeout)
+        meta = repair(
+            script_path,
+            error_log,
+            model_name=model_name,
+            **(
+                {"reasoning_effort": reasoning_effort}
+                if reasoning_effort is not None and repair_fn is None
+                else {}
+            ),
+            timeout=timeout,
+        )
 
         gpu_req = (
             int(meta["gpu_requirement"])
@@ -733,6 +889,7 @@ def run_experiment_bundle(
     token: str | None = None,
     timeout_sec: int = 7200,
     poll_sec: int = 15,
+    wait: bool = True,
 ) -> dict:
     """Execute or export a bundled run_experiments.py script via export_only, local, or kaggle."""
     if backend not in VALID_BACKENDS:
@@ -775,6 +932,17 @@ def run_experiment_bundle(
     runner_source = runner_path.read_text(encoding="utf-8")
     save_resp = kaggle_mcp.save_notebook(full_slug or None, title, runner_source, token=token)
     user, kernel_slug, full_slug, version_label = _resolve_saved_ref(save_resp, user, kernel_slug)
+
+    if not wait:
+        return {
+            "backend": "kaggle",
+            "status": "submitted",
+            "source": full_slug,
+            "user": user,
+            "slug": kernel_slug,
+            "url": save_resp.get("url") if isinstance(save_resp, dict) else None,
+            "jobs": [],
+        }
 
     deadline = time.monotonic() + timeout_sec
     last_status = "QUEUED"

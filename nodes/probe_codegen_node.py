@@ -2,7 +2,9 @@
 
 import base64
 import json
+import os
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -18,7 +20,10 @@ from tools.llm_client import is_openai_model, load_chat_model, resolve_model_nam
 
 _DEFAULT_CHAT_GOOGLE_CLS = ChatGoogleGenerativeAI
 
-TRAIN_FILE_PATTERN = re.compile(r"(train|run|finetune|glue|pissa|lora|main)", re.IGNORECASE)
+TRAIN_FILE_PATTERN = re.compile(r"(train|run|finetune|glue|pissa|lora|main|eval|test)", re.IGNORECASE)
+MODEL_FILE_PATTERN = re.compile(r"(model|backbone|net|builder|arch|module|__init__)", re.IGNORECASE)
+CONFIG_FILE_EXTS = (".yaml", ".yml")
+INSPECT_SUBDIRS = ("scripts", "tools", "models", "src", "configs", "config")
 GITHUB_HOSTS = {"github.com", "www.github.com"}
 
 
@@ -53,13 +58,16 @@ def parse_github_repo(url: str) -> tuple[str, str] | None:
 
 
 def _github_get(url: str, timeout: float, *, accept: str = "application/vnd.github+json") -> bytes:
-    request = Request(
-        url,
-        headers={
-            "User-Agent": "RunMyPaper/0.1",
-            "Accept": accept,
-        },
-    )
+    headers = {
+        "User-Agent": "RunMyPaper/0.1",
+        "Accept": accept,
+    }
+    if (urlsplit(url).hostname or "").lower() == "api.github.com":
+        load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+        token = (os.getenv("GITHUB_TOKEN") or os.getenv("PERSONAL_ACCESS_TOKEN") or "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+    request = Request(url, headers=headers)
     with urlopen(request, timeout=timeout, context=_ssl_context()) as response:
         return response.read()
 
@@ -86,7 +94,7 @@ def fetch_github_repo_context(
     max_chars: int = 35_000,
     timeout: float = 15.0,
 ) -> dict:
-    """Fetch README, dependency manifests, and up to 3 relevant Python scripts from GitHub."""
+    """Fetch README, dependency manifests, repo tree, and relevant Python/config files from GitHub."""
     parsed = parse_github_repo(repo_url)
     if parsed is None:
         raise ValueError(f"Invalid GitHub repository URL: {repo_url!r}")
@@ -101,13 +109,31 @@ def fetch_github_repo_context(
         for entry in root_entries
         if isinstance(entry, dict) and entry.get("type") == "file" and entry.get("name")
     }
+    root_dirs = {
+        entry["name"].lower(): entry["name"]
+        for entry in root_entries
+        if isinstance(entry, dict) and entry.get("type") == "dir" and entry.get("name")
+    }
+    repo_tree: list[str] = [
+        f"{entry['name']}/" if entry.get("type") == "dir" else entry["name"]
+        for entry in root_entries
+        if isinstance(entry, dict) and entry.get("name")
+    ]
 
     selected: list[dict] = []
-    for name in ("readme.md", "readme.rst", "readme.txt", "requirements.txt", "pyproject.toml"):
+    for name in (
+        "readme.md",
+        "readme.rst",
+        "readme.txt",
+        "requirements.txt",
+        "pyproject.toml",
+        "setup.py",
+        "environment.yml",
+    ):
         if name in by_lower:
             selected.append(by_lower[name])
 
-    py_candidates = [
+    train_candidates = [
         entry
         for entry in root_entries
         if isinstance(entry, dict)
@@ -115,27 +141,38 @@ def fetch_github_repo_context(
         and entry.get("name", "").endswith(".py")
         and TRAIN_FILE_PATTERN.search(entry["name"])
     ]
+    model_candidates: list[dict] = []
+    config_candidates: list[dict] = []
 
-    has_scripts_dir = any(
-        isinstance(entry, dict) and entry.get("type") == "dir" and entry.get("name") == "scripts"
-        for entry in root_entries
-    )
-    if has_scripts_dir and len(py_candidates) < 3:
+    for sub in INSPECT_SUBDIRS:
+        actual_dir = root_dirs.get(sub)
+        if not actual_dir:
+            continue
         try:
-            scripts_entries = json.loads(_github_get(f"{api_base}/scripts", timeout).decode("utf-8"))
-            if isinstance(scripts_entries, list):
-                for entry in scripts_entries:
-                    if (
-                        isinstance(entry, dict)
-                        and entry.get("type") == "file"
-                        and entry.get("name", "").endswith(".py")
-                        and TRAIN_FILE_PATTERN.search(entry["name"])
-                    ):
-                        py_candidates.append(entry)
+            sub_entries = json.loads(_github_get(f"{api_base}/{actual_dir}", timeout).decode("utf-8"))
         except (HTTPError, URLError, TimeoutError, OSError, json.JSONDecodeError):
-            pass
+            continue
+        if not isinstance(sub_entries, list):
+            continue
+        for entry in sub_entries:
+            if not isinstance(entry, dict) or not entry.get("name"):
+                continue
+            rel = entry.get("path") or f"{actual_dir}/{entry['name']}"
+            repo_tree.append(f"{rel}/" if entry.get("type") == "dir" else rel)
+            if entry.get("type") != "file":
+                continue
+            name = entry["name"]
+            if name.endswith(".py"):
+                if TRAIN_FILE_PATTERN.search(name):
+                    train_candidates.append(entry)
+                elif sub in ("models", "src") and MODEL_FILE_PATTERN.search(name):
+                    model_candidates.append(entry)
+            elif sub in ("configs", "config") and name.lower().endswith(CONFIG_FILE_EXTS):
+                config_candidates.append(entry)
 
-    selected.extend(py_candidates[:3])
+    selected.extend(train_candidates[:3])
+    selected.extend(model_candidates[:2])
+    selected.extend(config_candidates[:1])
 
     files: dict[str, str] = {}
     remaining = max(0, max_chars)
@@ -165,6 +202,7 @@ def fetch_github_repo_context(
         "repo_url": f"https://github.com/{owner}/{repo}",
         "owner": owner,
         "repo": repo,
+        "repo_tree": repo_tree[:80],
         "files": files,
         "truncated": truncated,
     }
@@ -224,23 +262,117 @@ def select_probe_target(report: dict, experiment_id: str | None = None) -> dict:
 
 
 PROBE_SYSTEM_PROMPT = """\
-You are an expert ML systems engineer generating a self-contained Python workload probe script for Kaggle T4x2 (16 GB VRAM per GPU).
+You are an expert ML systems engineer generating a self-contained Python workload probe script for Kaggle T4x2 (16 GB VRAM per GPU, ~9-12 hour session cap).
 
 Requirements for `script`:
-1. Self-contained single Python file using `argparse` with `--output-dir` (Path, required or defaulted to `./probe_output`).
-2. Before importing `transformers`, `peft`, or `datasets`, install a Kaggle `torchvision.io.VideoReader` shim so broken torchvision video extensions never crash imports. When importing `peft` without `torchao` quantization, disable incompatible `torchao` availability checks (`peft.import_utils.is_torchao_available = lambda: False` and `peft.tuners.lora.torchao.is_torchao_available = lambda: False`) to avoid Kaggle's preinstalled `torchao 0.10.0` `ImportError`.
-3. Clone the upstream GitHub repo into a job-private directory (e.g. `Path(args.output_dir) / "repo"` or `tempfile.mkdtemp(prefix="repo_")`) instead of a shared `/tmp/<repo>` path to prevent race conditions when parallel jobs run concurrently on GPU 0 and GPU 1, and add it to `sys.path`.
-4. Always use full Hugging Face dataset IDs with `namespace/name` (e.g. `load_dataset("nyu-mll/glue", "rte")`, never bare `"glue"`, which raises `HfUriError` on newer `huggingface_hub`).
-5. If an optional library not preinstalled on Kaggle (such as `bitsandbytes`) is needed, guard its import and auto-install via `subprocess.run([sys.executable, "-m", "pip", "install", "-q", ...], check=True)`.
+1. Self-contained single Python file using `argparse` with `--output-dir` (Path, required or defaulted to `./probe_output`). Always `import torch` at the top level of the file (before defining any `torch.nn.Module` subclass).
+2. Before importing `transformers`, `peft`, or `datasets`, guard against Kaggle's broken `torchvision.io.VideoReader` WITHOUT ever replacing `sys.modules["torchvision.io"]` (which breaks `torchvision.io.image` and `torchvision.datasets`): import `torchvision.io` normally and only attach a dummy `VideoReader` attribute if missing (`if not hasattr(torchvision.io, "VideoReader"): torchvision.io.VideoReader = object`). When importing `peft` without `torchao` quantization, disable incompatible `torchao` availability checks (`peft.import_utils.is_torchao_available = lambda: False` and `peft.tuners.lora.torchao.is_torchao_available = lambda: False`) to avoid Kaggle's preinstalled `torchao 0.10.0` `ImportError`.
+3. Clone the upstream GitHub repo into a job-private directory (e.g. `Path(args.output_dir) / "repo"` or `tempfile.mkdtemp(prefix="repo_")`) instead of a shared `/tmp/<repo>` path to prevent race conditions when parallel jobs run concurrently on GPU 0 and GPU 1, and add it to `sys.path` BEFORE checking/importing repo modules.
+4. Always use full Hugging Face dataset IDs with `namespace/name` (e.g. `load_dataset("nyu-mll/glue", "rte")`, never bare `"glue"`, which raises `HfUriError` on newer `huggingface_hub`). Probe real dataset access first and record `data_access` (`"ok"` if the real dataset is downloadable/accessible on Kaggle, `"missing"` if not bundled like ImageNet-1K/COCO/Kinetics, or `"restricted"` if gated/login required) and `dataset_used` (name of the dataset).
+5. If an optional library not preinstalled on Kaggle (such as `bitsandbytes`) is needed, guard its import and auto-install via `subprocess.run([sys.executable, "-m", "pip", "install", "-q", ...], check=True)`. For native CUDA extensions that often fail to compile on Kaggle Python 3.13 (such as `mamba-ssm`, `causal-conv1d`, `natten`, `flash-attn`), catch `subprocess.CalledProcessError` / `ImportError` and fall back cleanly to an equivalent pure-PyTorch implementation so the VRAM/timing probe still runs. Record `model_fidelity` as `"official"` if using the paper's actual architecture/repo modules, or `"proxy"` if using a simplified proxy model.
 6. Disable Weights & Biases (`os.environ["WANDB_DISABLED"] = "true"`, `os.environ["WANDB_MODE"] = "disabled"`).
-7. Use `fp16` AMP (`torch.float16`), NEVER `bf16` (T4 Turing GPUs do not support native bf16). When using `fp16` AMP with PyTorch `GradScaler`, always keep model master weights and all `requires_grad=True` parameters in `torch.float32` (`model = model.float()` before PEFT/optimizer) to prevent `ValueError: Attempting to unscale FP16 gradients`.
-8. Track per-GPU VRAM for each arm using `torch.cuda.reset_peak_memory_stats()`, `torch.cuda.max_memory_allocated()`, `torch.cuda.max_memory_reserved()`, and `nvidia-smi --query-gpu=memory.used --format=csv,nounits,noheader`.
-9. Measure step/iteration timing and compute `mean_sec_per_step` and `estimated_full_minutes` for each arm. Adapt `pilot_limits` to the experiment type: for training/fine-tuning, cap at `epochs` and `max_steps` gradient steps; for inference, zero-shot, RAG, or evaluation benchmarks, treat `max_steps` as the number of timed inference batches/samples (ignoring `epochs`, after 1–2 warmup iterations). Always iterate GPU stats only over `range(torch.cuda.device_count())`.
-10. Wrap each arm in `try ... except torch.cuda.OutOfMemoryError:` to record `status: "oom"` cleanly, call `torch.cuda.empty_cache()`, and continue.
+7. Use `fp16` AMP (`torch.float16`), NEVER `bf16` (T4 Turing GPUs do not support native bf16). When using `fp16` AMP with PyTorch `GradScaler`, always keep model master weights and all `requires_grad=True` parameters in `torch.float32` (`model = model.float()` before PEFT/optimizer) to prevent `ValueError: Attempting to unscale FP16 gradients`. Ensure input tensor dimensions match the model's expected resolution (e.g. 224x224 for ImageNet classification backbones unless the model explicitly accepts dynamic resolution).
+8. Track per-GPU VRAM for each arm using `torch.cuda.reset_peak_memory_stats()` (no string device arg), `torch.cuda.max_memory_allocated()`, `torch.cuda.max_memory_reserved()`, and `nvidia-smi --query-gpu=memory.used --format=csv,nounits,noheader`.
+9. Measure step/iteration timing and compute `mean_sec_per_step` and `estimated_full_minutes` for each arm using the REAL paper full-run scale (NEVER the 20-step pilot count!):
+   - For training/fine-tuning: `estimated_full_minutes = mean_sec_per_step * (paper_train_samples / paper_batch_size) * paper_epochs / 60.0` (cap pilot execution at `epochs` and `max_steps` gradient steps).
+   - For inference/RAG/evaluation: `estimated_full_minutes = mean_sec_per_step * (paper_eval_samples / eval_batch_size) / 60.0` (cap pilot at `max_steps` timed batches after 1-2 warmup iterations).
+   - Record `paper_train_samples`, `paper_batch_size`, and `paper_epochs` inside `settings_provenance.reported_in_paper`. Always iterate GPU stats only over `range(torch.cuda.device_count())`.
+10. Wrap each arm in `try ... except torch.cuda.OutOfMemoryError:` (record `status: "oom"`) and `except Exception as exc:` (record `status: "error"` and ALWAYS populate `"error": traceback.format_exc()[-2000:]` on the arm dict), call `torch.cuda.empty_cache()`, and continue.
 11. Write `<output_dir>/probe_report.json` compatible with `normalize_probe()`:
-   - Top-level keys: `experiment`, `paper_id`, `experiment_id`, `proposal_id` (if available), `environment` (`gpu_count`, `gpus` list of `{name, total_vram_mb}`), `settings_provenance` (`reported_in_paper` dict vs `pilot_chosen` dict), `arms` (list of dicts with `name`, `status` in `{"ok", "oom", "error"}`, `peak_vram_allocated_mb_per_gpu`, `peak_vram_reserved_mb_per_gpu`, `nvidia_smi_peak_mb_per_gpu`, `mean_sec_per_step`, `estimated_full_minutes`).
-12. Output valid, runnable Python 3.10+ code only in `script` (no markdown fences).
+   - Top-level keys: `experiment`, `paper_id`, `experiment_id`, `proposal_id` (if available), `dataset_used` (string), `data_access` (`"ok"` | `"missing"` | `"restricted"`), `model_fidelity` (`"official"` | `"proxy"`), `environment` (`gpu_count`, `gpus` list of `{name, total_vram_mb}`), `settings_provenance` (`reported_in_paper` dict vs `pilot_chosen` dict), `arms` (list of dicts with `name`, `status` in `{"ok", "oom", "error"}`, `error` string whenever `status != "ok"`, `peak_vram_allocated_mb_per_gpu`, `peak_vram_reserved_mb_per_gpu`, `nvidia_smi_peak_mb_per_gpu`, `mean_sec_per_step`, `estimated_full_minutes`).
+12. Output valid, runnable Python 3.10+ code using standard ASCII identifiers only in `script` (no markdown fences).
 """
+
+
+def _script_meta_path(script_path: Path | str) -> Path:
+    dest = Path(script_path)
+    return dest.with_suffix(".meta.json")
+
+
+def load_script_meta(script_path: Path | str) -> dict:
+    meta_file = _script_meta_path(script_path)
+    if not meta_file.is_file():
+        return {}
+    try:
+        data = json.loads(meta_file.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_script_meta(
+    script_path: Path | str,
+    *,
+    paper_id: str | None = None,
+    experiment_id: str | None = None,
+    code_url: str | None = None,
+    repo_context: dict | None = None,
+    run_mode: str | None = None,
+    smoke_test_context: dict | None = None,
+) -> Path:
+    meta_file = _script_meta_path(script_path)
+    meta = load_script_meta(script_path)
+    if paper_id is not None:
+        meta["paper_id"] = paper_id
+    if experiment_id is not None:
+        meta["experiment_id"] = experiment_id
+    if code_url is not None:
+        meta["code_url"] = code_url
+    if repo_context is not None:
+        meta["repo_context"] = repo_context
+    if run_mode is not None:
+        meta["run_mode"] = run_mode
+    if smoke_test_context is not None:
+        meta["smoke_test_context"] = smoke_test_context
+    meta.setdefault("repair_history", [])
+    meta_file.parent.mkdir(parents=True, exist_ok=True)
+    meta_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return meta_file
+
+
+def append_repair_history(script_path: Path | str, error_log_tail: str, *, max_entries: int = 8) -> list[dict]:
+    meta_file = _script_meta_path(script_path)
+    meta = load_script_meta(script_path)
+    history = meta.get("repair_history")
+    if not isinstance(history, list):
+        history = []
+    history.append({
+        "attempt": len(history) + 1,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "error": (error_log_tail or "")[-2000:],
+    })
+    history = history[-max_entries:]
+    meta["repair_history"] = history
+    meta_file.parent.mkdir(parents=True, exist_ok=True)
+    meta_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return history
+
+
+def build_repair_payload(script_path: Path | str, existing_script: str, error_log_tail: str) -> dict:
+    meta = load_script_meta(script_path)
+    payload: dict = {
+        "existing_script": existing_script,
+        "error_log_tail": error_log_tail,
+    }
+    history = meta.get("repair_history")
+    if isinstance(history, list) and history:
+        payload["previous_repair_attempts"] = history
+    repo_context = meta.get("repo_context")
+    if isinstance(repo_context, dict) and repo_context:
+        payload["repo_context"] = repo_context
+    smoke_ctx = meta.get("smoke_test_context")
+    if isinstance(smoke_ctx, dict) and smoke_ctx:
+        payload["smoke_test_context"] = smoke_ctx
+    if meta.get("run_mode"):
+        payload["run_mode"] = meta["run_mode"]
+    return payload
+
+
+REPAIR_GUIDANCE = (
+    "\nFix the failing script based on the provided error log while preserving all required JSON output fields. "
+    "Review `previous_repair_attempts` (if provided) so you do NOT reintroduce errors already fixed in prior rounds, "
+    "and consult `repo_context` (if provided) to verify exact module paths, CLI flags, and dependencies."
+)
 
 
 def _validate_python_syntax(source: str, filename: str) -> None:
@@ -250,18 +382,23 @@ def _validate_python_syntax(source: str, filename: str) -> None:
         raise ValueError(f"Generated probe script has invalid Python syntax: {exc}") from exc
 
 
-def _load_gemini_model(model_name: str | None, timeout: float):
+def _load_gemini_model(
+    model_name: str | None,
+    timeout: float,
+    reasoning_effort: str | None = None,
+):
     resolved = resolve_model_name(model_name, "CODEGEN_MODEL", DEFAULT_GEMINI_MODEL)
+    effort = (reasoning_effort or "").strip().lower() or "medium"
     if not is_openai_model(resolved) and ChatGoogleGenerativeAI is not _DEFAULT_CHAT_GOOGLE_CLS:
         load_dotenv(Path(__file__).resolve().parents[1] / ".env")
         clean_name = resolved[len("google:"):] if resolved.lower().startswith("google:") else resolved
         return ChatGoogleGenerativeAI(
             model=clean_name,
-            thinking_level="medium",
+            thinking_level=effort,
             max_retries=3,
             timeout=timeout,
         )
-    return load_chat_model(resolved, timeout=timeout)
+    return load_chat_model(resolved, timeout=timeout, thinking_level=effort)
 
 
 def generate_probe_script(
@@ -273,6 +410,7 @@ def generate_probe_script(
     epochs: int = 1,
     max_steps: int | None = 20,
     model_name: str | None = None,
+    reasoning_effort: str | None = None,
     timeout: float = DEFAULT_GEMINI_TIMEOUT,
 ) -> dict:
     """Generate and syntax-check a self-contained workload probe script from an analysis report."""
@@ -285,7 +423,11 @@ def generate_probe_script(
         "pilot_limits": {"epochs": epochs, "max_steps": max_steps},
         "repo_context": repo_context,
     }
-    model = _load_gemini_model(model_name, timeout)
+    model = (
+        _load_gemini_model(model_name, timeout, reasoning_effort=reasoning_effort)
+        if reasoning_effort is not None
+        else _load_gemini_model(model_name, timeout)
+    )
     generated = model.with_structured_output(GeneratedProbeScript).invoke([
         ("system", PROBE_SYSTEM_PROMPT),
         ("human", json.dumps(payload, ensure_ascii=False)),
@@ -295,6 +437,13 @@ def generate_probe_script(
     _validate_python_syntax(generated.script, str(dest))
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(generated.script, encoding="utf-8")
+    save_script_meta(
+        dest,
+        paper_id=target["paper_id"],
+        experiment_id=target["experiment_id"],
+        code_url=target["code_url"],
+        repo_context=repo_context,
+    )
 
     return {
         "script_path": str(dest),
@@ -311,21 +460,28 @@ def repair_probe_script(
     error_log: str,
     *,
     model_name: str | None = None,
+    reasoning_effort: str | None = None,
     timeout: float = DEFAULT_GEMINI_TIMEOUT,
 ) -> dict:
     """Repair an existing probe script using the tail of an error log."""
     dest = Path(script_path)
     existing_script = dest.read_text(encoding="utf-8")
     tail_log = error_log[-4000:]
+    repair_payload = build_repair_payload(dest, existing_script, tail_log)
 
-    model = _load_gemini_model(model_name, timeout)
+    model = (
+        _load_gemini_model(model_name, timeout, reasoning_effort=reasoning_effort)
+        if reasoning_effort is not None
+        else _load_gemini_model(model_name, timeout)
+    )
     repaired = model.with_structured_output(GeneratedProbeScript).invoke([
-        ("system", PROBE_SYSTEM_PROMPT + "\nFix the failing probe script based on the provided error log while preserving all probe_report.json requirements."),
-        ("human", json.dumps({"existing_script": existing_script, "error_log_tail": tail_log}, ensure_ascii=False)),
+        ("system", PROBE_SYSTEM_PROMPT + REPAIR_GUIDANCE),
+        ("human", json.dumps(repair_payload, ensure_ascii=False)),
     ])
 
     _validate_python_syntax(repaired.script, str(dest))
     dest.write_text(repaired.script, encoding="utf-8")
+    append_repair_history(dest, tail_log)
 
     return {
         "script_path": str(dest),

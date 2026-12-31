@@ -120,6 +120,13 @@ CODE_URL_RE = re.compile(
     re.IGNORECASE,
 )
 
+_BROKEN_URL_UNDERSCORE_RE = re.compile(
+    r"((?:https?://)?(?:www\.)?(?:github\.com|gitlab\.com|huggingface\.co)/[^\s<>\"'{}]*?)"
+    r"(?:\\_\s*|_\s+)"
+    r"([A-Za-z0-9._/-]+)",
+    re.IGNORECASE,
+)
+
 
 def decode_abstract(inverted_index: dict | None) -> str | None:
     if not inverted_index:
@@ -132,9 +139,15 @@ def extract_code_urls(text: str | None) -> list[str]:
     """Extract normalized https:// code repository URLs from text."""
     if not text:
         return []
+    normalized = re.sub(r"(https?:)\s+//", r"\1//", text)
+    while True:
+        updated = _BROKEN_URL_UNDERSCORE_RE.sub(r"\1_\2", normalized)
+        if updated == normalized:
+            break
+        normalized = updated
     urls: list[str] = []
     seen: set[str] = set()
-    for match in CODE_URL_RE.finditer(text):
+    for match in CODE_URL_RE.finditer(normalized):
         host = match.group(1).lower()
         path = match.group(2).rstrip(".,);:]'\"/")
         parts = [part for part in path.split("/") if part]

@@ -18,12 +18,16 @@ from nodes.batch_analysis_node import (
 )
 from nodes.probe_codegen_node import (
     PROBE_SYSTEM_PROMPT,
+    REPAIR_GUIDANCE,
     GeneratedProbeScript,
     _validate_python_syntax,
+    append_repair_history,
+    build_repair_payload,
     fetch_github_repo_context,
+    save_script_meta,
     select_probe_target,
 )
-from tools.llm_client import is_openai_model, resolve_model_name
+from tools.llm_client import is_openai_model, is_openai_reasoning_model, resolve_model_name
 
 PROBE_BATCH_STATE_FILENAME = "probe_batches.json"
 
@@ -71,6 +75,22 @@ def _find_probe_batch_record(state_dir: Path, batch_id: str) -> dict:
     raise ValueError(f"Probe batch not found: {batch_id}")
 
 
+_ACTIVE_BATCH_STATUSES = {
+    "queued", "queue", "pending", "waiting", "running",
+    "in_progress", "validating", "finalizing", "submitted",
+}
+
+
+def delete_probe_codegen_batch(state_dir: Path, batch_id: str) -> dict:
+    record = _find_probe_batch_record(state_dir, batch_id)
+    status = str(record.get("status") or "").lower().strip()
+    if status in _ACTIVE_BATCH_STATUSES:
+        raise RuntimeError(f"Cannot delete active probe batch {batch_id} (status={status}).")
+    remaining = [item for item in list_probe_codegen_batches(state_dir) if item.get("batch_id") != batch_id]
+    _save_probe_codegen_batches(state_dir, remaining)
+    return record
+
+
 def submit_probe_codegen_batch(
     report_files: list[Path],
     *,
@@ -82,6 +102,7 @@ def submit_probe_codegen_batch(
     backend: str = "kaggle",
     parallel_single_gpu: bool = True,
     model_name: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict:
     """Submit probe script generation for multiple analysis reports to OpenAI or Gemini Batch API."""
     if not report_files:
@@ -103,6 +124,13 @@ def submit_probe_codegen_batch(
                 repo_context = repo_cache[code_url]
 
             script_name = f"probe_{idx}_{report_file.stem}.py"
+            save_script_meta(
+                out_dir / "scripts" / script_name,
+                paper_id=target.get("paper_id"),
+                experiment_id=target.get("experiment_id"),
+                code_url=code_url,
+                repo_context=repo_context,
+            )
             payload = {
                 "target": target,
                 "pilot_limits": {"epochs": epochs, "max_steps": max_steps},
@@ -148,7 +176,10 @@ def submit_probe_codegen_batch(
                     },
                 },
             }
-            if not resolved_model.lower().startswith(("o1", "o3", "o4", "gpt-5")):
+            if is_openai_reasoning_model(resolved_model):
+                if reasoning_effort:
+                    body["reasoning_effort"] = reasoning_effort
+            else:
                 body["temperature"] = 0
             lines.append(json.dumps({
                 "custom_id": item["script_name"],
@@ -248,6 +279,7 @@ def submit_probe_repair_batch(
     run_id: str | None = None,
     backend: str = "kaggle",
     model_name: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict:
     """Submit repair requests for failed probe scripts to OpenAI or Gemini Batch API."""
     if not failed_jobs:
@@ -267,14 +299,13 @@ def submit_probe_repair_batch(
             continue
         existing_script = script_file.read_text(encoding="utf-8")
         tail_log = str(job.get("error") or "")[-4000:]
+        repair_payload = build_repair_payload(script_file, existing_script, tail_log)
+        append_repair_history(script_file, tail_log)
         prepared_items.append({
             "script_name": sname,
             "script_path": str(script_file),
             "job_id": job.get("job_id"),
-            "human_payload": json.dumps(
-                {"existing_script": existing_script, "error_log_tail": tail_log},
-                ensure_ascii=False,
-            ),
+            "human_payload": json.dumps(repair_payload, ensure_ascii=False),
         })
 
     if not prepared_items:
@@ -283,10 +314,7 @@ def submit_probe_repair_batch(
 
     resolved_model = resolve_model_name(model_name, "CODEGEN_MODEL", DEFAULT_GEMINI_MODEL)
     provider = "openai" if is_openai_model(resolved_model) else "gemini"
-    system_prompt = (
-        PROBE_SYSTEM_PROMPT
-        + "\nFix the failing probe script based on the provided error log while preserving all probe_report.json requirements."
-    )
+    system_prompt = PROBE_SYSTEM_PROMPT + REPAIR_GUIDANCE
 
     if provider == "openai":
         from openai.lib._pydantic import to_strict_json_schema
@@ -310,7 +338,10 @@ def submit_probe_repair_batch(
                     },
                 },
             }
-            if not resolved_model.lower().startswith(("o1", "o3", "o4", "gpt-5")):
+            if is_openai_reasoning_model(resolved_model):
+                if reasoning_effort:
+                    body["reasoning_effort"] = reasoning_effort
+            else:
                 body["temperature"] = 0
             lines.append(json.dumps({
                 "custom_id": item["script_name"],

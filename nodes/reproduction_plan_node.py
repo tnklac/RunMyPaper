@@ -59,7 +59,7 @@ def reproduction_plan(report: dict) -> dict:
 
     return {
         "paper_id": report.get("paper_id"),
-        "title": report.get("title"),
+        "title": report.get("title") or report.get("paper_title"),
         "contributions": [
             {"id": item["id"], "claim": item["claim"], "sources": item["sources"]}
             for item in report["contributions"]
@@ -103,6 +103,23 @@ def rerank_plans(plans: list[dict]) -> list[dict]:
         top_candidate = next((c for c in candidates if c["experiment_id"] == top_id), None)
         statuses = [fit.get("status", "unknown") for c in candidates for fit in c.get("hardware_fit", [])]
         best_status = min(statuses, key=lambda s: HARDWARE_FIT_RANK.get(s, 2)) if statuses else "unknown"
+        probed_candidate = next(
+            (c for c in candidates if isinstance(c.get("workload_probe"), dict)),
+            None,
+        )
+        wp = probed_candidate.get("workload_probe") if probed_candidate else None
+        probe_summary = None
+        if isinstance(wp, dict):
+            probe_summary = {
+                "experiment_id": probed_candidate.get("experiment_id"),
+                "experiment": wp.get("probed_experiment") or probed_candidate.get("experiment"),
+                "status": wp.get("status"),
+                "peak_vram_mb_per_gpu": wp.get("peak_vram_mb_per_gpu"),
+                "estimated_full_minutes": wp.get("estimated_full_minutes"),
+                "dataset_used": wp.get("dataset_used"),
+                "data_access": wp.get("data_access"),
+                "model_fidelity": wp.get("model_fidelity"),
+            }
         ranked.append({
             "rank": rank,
             "paper_id": plan.get("paper_id"),
@@ -115,5 +132,6 @@ def rerank_plans(plans: list[dict]) -> list[dict]:
             "suggested_experiment_id": top_id,
             "suggested_run_count": len(top_candidate.get("required_runs", [])) if top_candidate else 0,
             "has_proposal": any(c.get("proposals") for c in candidates),
+            "probe_summary": probe_summary,
         })
     return ranked

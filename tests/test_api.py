@@ -388,6 +388,7 @@ class TestAPI(unittest.TestCase):
             "exists": False,
             "jobs": [],
             "failed_jobs": [],
+            "available_reports": [],
         })
 
         # Fallback to newest kaggle_output*/experiments_report.json
@@ -578,6 +579,7 @@ class TestAPI(unittest.TestCase):
                 "exists": False,
                 "total_jobs": 0,
                 "failed_jobs": [],
+                "available_reports": [],
             })
 
             import_dir = run_dir / "kaggle_probe_imports" / "batch-slug"
